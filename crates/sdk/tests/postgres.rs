@@ -443,7 +443,6 @@ async fn the_sweep_deletes_the_data_of_ended_runs() {
     world.close().await;
 }
 
-/// The time now, in epoch milliseconds.
 /// A list that names no limit answers pages of the sizes world-postgres's
 /// storage does.
 #[tokio::test(flavor = "multi_thread")]
@@ -501,6 +500,7 @@ async fn lists_have_world_postgres_default_page_sizes() {
     world.close().await;
 }
 
+/// The time now, in epoch milliseconds.
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
