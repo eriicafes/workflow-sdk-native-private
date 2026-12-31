@@ -113,4 +113,4 @@ impl Drop for Waiter {
 
 #[cfg(test)]
 #[path = "signals_tests.rs"]
-pub(super) mod tests;
+mod tests;

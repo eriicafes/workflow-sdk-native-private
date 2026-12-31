@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use workflow_sdk_rs_protocol::world::StreamsWriteMultiInput;
 
 use crate::worlds::local::db::{Config, DATABASE_FILE_NAME, Storage};
-use crate::worlds::local::signals::tests::{contents, differing};
+use crate::worlds::local::testing::{contents, differing};
 use serde::Deserialize;
 use serde_json::Value;
 use workflow_sdk_rs_protocol::time::Timestamp;

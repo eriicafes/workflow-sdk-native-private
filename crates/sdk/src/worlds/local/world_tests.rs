@@ -16,7 +16,7 @@ use workflow_sdk_rs_core::protocol::rules::RulesCall;
 use workflow_sdk_rs_core::protocol::status::Status;
 use workflow_sdk_rs_core::protocol::store::{StoreAnswer, StoreRequest};
 
-use super::super::signals::tests::{contents, differing};
+use super::super::testing::{contents, differing};
 use super::*;
 use crate::worlds::{QueueHandlerResult, QueueMeta, StoreTransaction};
 
