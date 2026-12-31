@@ -20,9 +20,11 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"runtime/debug"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 )
 
 // Core is the core's module, compiled once. Each Instance of it runs one
@@ -120,12 +122,41 @@ func compile(ctx context.Context, module []byte, cache wazero.CompilationCache) 
 		runtime.Close(ctx)
 		return nil, fmt.Errorf("instantiate the core's zstd: %w", err)
 	}
-	compiled, err := runtime.CompileModule(ctx, module)
+	// With several workers wazero fails the compile when its context is
+	// canceled, and with one it doesn't look, so the context is one that is
+	// never canceled: Load finishes with any number.
+	compileCtx := experimental.WithCompilationWorkers(context.WithoutCancel(ctx), compileWorkers())
+	compiled, err := runtime.CompileModule(compileCtx, module)
 	if err != nil {
 		runtime.Close(ctx)
 		return nil, fmt.Errorf("compile the core: %w", err)
 	}
 	return &Core{runtime: runtime, compiled: compiled, cache: cache}, nil
+}
+
+// maxCompileWorkers bounds the goroutines that compile the module, since
+// each adds about 8 MB to the peak memory of a Load.
+const maxCompileWorkers = 4
+
+// compileMemory is the memory limit (GOMEMLIMIT) below which one goroutine
+// compiles the module: a process with a lower one has little memory to
+// spare, and several workers go over the limit or collect garbage to stay
+// under it.
+const compileMemory = 128 << 20
+
+// compileWorkers returns how many goroutines compile the module: one fewer
+// than GOMAXPROCS, within the bounds above. The compiled code, and so what
+// the cache holds, is the same for any number.
+//
+// Go rounds a container's CPU limit up to GOMAXPROCS, and to at least 2, so
+// one fewer is what the container has all of. Workers that share a
+// processor compile slower than one goroutine. It also leaves a processor
+// to the rest of the program, which may be starting.
+func compileWorkers() int {
+	if debug.SetMemoryLimit(-1) < compileMemory {
+		return 1
+	}
+	return min(max(goruntime.GOMAXPROCS(0)-1, 1), maxCompileWorkers)
 }
 
 // defaultCacheDir returns workflow-sdk-native/<module hash> under the
