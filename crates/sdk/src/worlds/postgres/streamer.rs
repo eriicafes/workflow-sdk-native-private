@@ -10,8 +10,15 @@
 //! Nothing is appended after a stream's end. What each writer has stored is
 //! kept in `workflow_stream_writers`, so a write sent again stores nothing
 //! twice.
+//!
+//! No index finds a stream's end or its nth chunk, so both take a walk of
+//! the stream's rows. The World remembers for a moment where its walks came
+//! to ([`Places`]), so a read or a write that goes on from there reads only
+//! the rows after it.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -22,6 +29,7 @@ use workflow_sdk_rs_protocol::client::{
 };
 use workflow_sdk_rs_protocol::payload::Payload;
 
+use super::codec::Sql;
 use super::notify::{Note, Notifications};
 use super::retention::STREAM_TOPIC;
 use super::store::{Db, Fail, Session};
@@ -36,6 +44,11 @@ pub(super) const MAX_STREAM_WAIT: Duration = Duration::from_secs(30);
 /// How often a waiting read reads again without a notification, in case
 /// the listening connection missed one.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a [`Place`] is used after the walk that found it. A writer that
+/// doesn't take the stream's lock can store a row before the place, and
+/// reads take that row into account once the place is too old.
+const PLACE_AGE: Duration = STREAM_POLL_INTERVAL;
 
 /// Appends chunks to a stream, and its end when `eof`. Of a writer's
 /// chunks, only those it has not stored are appended. Reports whether it had
@@ -88,6 +101,8 @@ async fn append_in(
     eof: bool,
     writer: Option<WriterPosition<'_>>,
 ) -> Result<Append, Fail> {
+    let started = Instant::now();
+    let checked = db.places.get(name, &PlaceKey::Head);
     let mut sql = db.sql();
     sql.push("SELECT pg_advisory_xact_lock(hashtextextended(")
         .text(&format!("{}:s:{name}", db.schema))
@@ -95,7 +110,9 @@ async fn append_in(
         .text(name)
         .push(") AS head, EXISTS (SELECT 1 FROM workflow.workflow_stream_chunks WHERE stream_id = ")
         .text(name)
-        .push(" AND eof) AS ended, COALESCE((SELECT expired_at IS NOT NULL FROM workflow.workflow_runs WHERE id = ")
+        .push(" AND eof AND id > ")
+        .text(checked.as_ref().map_or("", |place| &place.id))
+        .push(") AS ended, COALESCE((SELECT expired_at IS NOT NULL FROM workflow.workflow_runs WHERE id = ")
         .text(run_id)
         .push(" FOR SHARE), false) AS purged, EXISTS (SELECT 1 FROM workflow.workflow_swept_runs WHERE run_id = ")
         .text(run_id)
@@ -120,6 +137,14 @@ async fn append_in(
             );
         }
         return Ok(Append::Dropped);
+    }
+    if let Some(head) = &head {
+        let place = Place {
+            id: head.clone(),
+            index: None,
+            found: checked.map_or(started, |place| place.found),
+        };
+        db.places.set(name, PlaceKey::Head, place);
     }
     let mut sql = db.sql();
     if let Some(writer) = writer {
@@ -255,60 +280,107 @@ pub(super) async fn read(
         .filter(|cursor| !cursor.is_empty())
         .and_then(|cursor| STANDARD.decode(cursor).ok())
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    let after = cursor
-        .as_ref()
-        .and_then(|cursor| cursor.get("c")?.as_str().map(str::to_owned));
-    let mut base = cursor
-        .as_ref()
-        .and_then(|cursor| cursor.get("i")?.as_i64())
-        .unwrap_or(0);
-    let mut skip = 0;
-    if cursor.is_none() {
-        base = match input.start_index.unwrap_or(0) {
+    let after = cursor.as_ref().and_then(|cursor| cursor.get("c")?.as_str());
+    let base = match &cursor {
+        Some(cursor) => cursor
+            .get("i")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+        None => match input.start_index.unwrap_or(0) {
             start if start < 0 => (info(db, &input.name).await?.tail_index + 1 + start).max(0),
             start => start,
-        };
-        skip = base;
-    }
-    let end = first_eof(&input.name, db);
-    let mut sql = db.sql();
+        },
+    };
+    let started = Instant::now();
+    let mut place = match after {
+        Some(after) => db.places.get(&input.name, &PlaceKey::After(after.into())),
+        None if cursor.is_none() && base > 0 => db.places.get(&input.name, &PlaceKey::Index(base)),
+        None => Some(Place {
+            id: String::new(),
+            index: Some(0),
+            found: started,
+        }),
+    };
     // One statement reads the chunks and whether the stream ended, so an end
     // is never seen without the chunks written before it.
-    sql.push(&format!(
-        "SELECT ended.done, chunks.id, chunks.data FROM (SELECT {end} IS NOT NULL AS done) ended"
-    ))
-    .push(" LEFT JOIN (SELECT id, data FROM workflow.workflow_stream_chunks WHERE NOT eof AND stream_id = ")
-        .text(&input.name)
-        .push(&format!(" AND ({end} IS NULL OR id < {end})"));
-    if let Some(after) = &after {
-        sql.push(" AND id > ").text(after);
+    let mut sql = db.sql();
+    match &place {
+        // The stream's end, if it has one, is past the place.
+        Some(place) => {
+            sql.push("SELECT ''::text AS place, false AS ended, id, data, eof FROM workflow.workflow_stream_chunks WHERE stream_id = ")
+                .text(&input.name)
+                .push(" AND id > ")
+                .text(&place.id)
+                .push(" ORDER BY id LIMIT ")
+                .int(limit + 1);
+        }
+        None => {
+            sql.push(
+                "SELECT place.id::text AS place, place.ended, page.id, page.data, page.eof FROM (",
+            );
+            push_place(&mut sql, &input.name, after, base);
+            sql.push(") place LEFT JOIN LATERAL (SELECT id, data, eof FROM workflow.workflow_stream_chunks WHERE stream_id = ")
+                .text(&input.name)
+                .push(" AND id > place.id AND NOT place.ended ORDER BY id LIMIT ")
+                .int(limit + 1)
+                .push(") page ON true ORDER BY page.id");
+        }
     }
-    sql.push(" ORDER BY id OFFSET ")
-        .int(skip)
-        .push(" LIMIT ")
-        .int(limit + 1)
-        .push(") chunks ON true ORDER BY chunks.id");
     let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
         .fetch_all(&db.pool)
         .await?;
-    let done: bool = match rows.first() {
-        Some(row) => row.try_get("done")?,
-        None => false,
-    };
-    let has_more = rows.len() as i64 > limit;
+    let mut done = false;
+    if place.is_none()
+        && let Some(row) = rows.first()
+    {
+        done = row.try_get("ended")?;
+        place = row
+            .try_get::<Option<String>, _>("place")?
+            .filter(|_| !done)
+            .map(|id| Place {
+                id,
+                index: after.is_none().then_some(base),
+                found: started,
+            });
+    }
     let mut data = Vec::new();
     let mut last_id = None;
-    for row in rows.iter().take(limit as usize) {
-        // A stream with no chunks to read has one row, without any.
+    let mut has_more = false;
+    for row in &rows {
+        // A place with no rows after it has one row, without any.
         let Some(id) = row.try_get::<Option<String>, _>("id")? else {
             break;
         };
+        if row.try_get("eof")? {
+            done = true;
+            break;
+        }
+        if data.len() as i64 == limit {
+            has_more = true;
+            break;
+        }
         let bytes: Vec<u8> = row.try_get("data")?;
         data.push(StreamChunk {
             index: (base + data.len() as i64) as u64,
             data: Payload::from(bytes),
         });
         last_id = Some(id);
+    }
+    if let Some(place) = place.filter(|_| !done) {
+        let next = base + data.len() as i64;
+        let place = Place {
+            id: last_id.clone().unwrap_or(place.id),
+            // The caller's cursor can name any index for its chunk.
+            index: place.index.filter(|index| *index == base).map(|_| next),
+            found: place.found,
+        };
+        // The next page is asked for by the cursor, or without one by index.
+        if has_more {
+            db.places
+                .set(&input.name, PlaceKey::After(place.id.clone()), place);
+        } else if place.index.is_some() && next > 0 {
+            db.places.set(&input.name, PlaceKey::Index(next), place);
+        }
     }
     let done = done && !has_more;
     let cursor = match (has_more, last_id) {
@@ -324,6 +396,34 @@ pub(super) async fn read(
         has_more,
         done,
     })
+}
+
+/// Appends the walk that finds where a page of a stream starts: the ID of
+/// the chunk the page goes on after, which is `after` or the last of the
+/// first `skip`, and whether the stream ended before it. The ID is `NULL`
+/// when the stream has fewer rows.
+fn push_place(sql: &mut Sql, name: &str, after: Option<&str>, skip: i64) {
+    sql.push(
+        "SELECT start.id, EXISTS (SELECT 1 FROM workflow.workflow_stream_chunks WHERE stream_id = ",
+    )
+    .text(name)
+    .push(" AND eof AND (start.id IS NULL OR id <= start.id)) AS ended FROM ");
+    match after {
+        Some(after) => {
+            sql.push("(SELECT ")
+                .text(after)
+                .push("::varchar AS id) start");
+        }
+        None => {
+            sql.push("(SELECT 1) one LEFT JOIN (SELECT id FROM workflow.workflow_stream_chunks WHERE stream_id = ")
+                .text(name)
+                .push(" ORDER BY id OFFSET ")
+                .int(skip - 1)
+                .push(" LIMIT 1) start ON true");
+        }
+    }
+    // Keeps the walk from being planned into the page's read.
+    sql.push(" OFFSET 0");
 }
 
 /// `streams.getChunks` that waits up to the call's `wait` while the stream
@@ -374,6 +474,69 @@ pub(super) async fn list(db: &Db, run_id: &str) -> Result<Vec<String>, Fail> {
     rows.iter()
         .map(|row| row.try_get::<String, _>(0).map_err(Fail::from))
         .collect()
+}
+
+/// A place in a stream: after the row `id`, where no row up to it ends the
+/// stream.
+#[derive(Clone, Debug)]
+struct Place {
+    id: String,
+    /// How many chunks the stream has up to it, when they were counted.
+    index: Option<i64>,
+    /// When the walk that found it began.
+    found: Instant,
+}
+
+/// What a [`Place`] is looked up by.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PlaceKey {
+    /// The index of the next chunk, which a read without a cursor names.
+    Index(i64),
+    /// The ID of the last chunk, which a cursor names.
+    After(String),
+    /// The stream's last row, which a write goes on after.
+    Head,
+}
+
+/// The places in streams found in the last [`PLACE_AGE`].
+#[derive(Clone, Default)]
+pub(super) struct Places(Arc<Mutex<PlacesFound>>);
+
+#[derive(Default)]
+struct PlacesFound {
+    places: HashMap<(String, PlaceKey), Place>,
+    /// When the old ones were last removed.
+    pruned: Option<Instant>,
+}
+
+impl Places {
+    fn get(&self, name: &str, key: &PlaceKey) -> Option<Place> {
+        let found = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        found
+            .places
+            .get(&(name.to_owned(), key.clone()))
+            .filter(|place| place.found.elapsed() < PLACE_AGE)
+            .cloned()
+    }
+
+    /// Keeps a place, unless a later walk found the one kept.
+    fn set(&self, name: &str, key: PlaceKey, place: Place) {
+        let mut found = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if found.pruned.is_none_or(|at| at.elapsed() >= PLACE_AGE) {
+            found
+                .places
+                .retain(|_, place| place.found.elapsed() < PLACE_AGE);
+            found.pruned = Some(Instant::now());
+        }
+        let key = (name.to_owned(), key);
+        if found
+            .places
+            .get(&key)
+            .is_none_or(|kept| kept.found <= place.found)
+        {
+            found.places.insert(key, place);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -55,6 +55,8 @@ pub(super) struct Db {
     /// base prefix, and the deployment's ID when the World has one.
     pub(super) job_prefix: String,
     pub(super) limits: RulesLimits,
+    /// Where reads and writes of streams came to.
+    pub(super) places: super::streamer::Places,
 }
 
 /// A failure of the database, or a refusal that ends a call.
