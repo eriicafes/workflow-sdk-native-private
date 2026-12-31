@@ -494,6 +494,15 @@ impl JobLocks {
         }
     }
 
+    /// Releases every job and named queue `worker_ids` hold.
+    pub(super) async fn unlock(&self, worker_ids: &[String]) -> Result<(), sqlx::Error> {
+        let sql = format!("SELECT {}.force_unlock_workers($1::text[])", self.graphile);
+        self.queries
+            .fetch_all(sqlx::query(sqlx::AssertSqlSafe(sql)).bind(worker_ids))
+            .await?;
+        Ok(())
+    }
+
     /// Releases the locks of `tasks`' jobs unrenewed for longer than the
     /// policy's stale window. Returns how many.
     pub(super) async fn sweep(
