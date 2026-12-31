@@ -295,7 +295,7 @@ impl Db {
                 let (values, has_more) = self
                     .entity_page(
                         &format!("{} FROM workflow.workflow_steps s", sql::step_object(true)),
-                        (Some("s.created_at"), "s.step_id"),
+                        "s.step_id",
                         Some(filter),
                         &input.pagination,
                         DEFAULT_PAGE_LIMIT,
@@ -311,7 +311,7 @@ impl Db {
                     data.iter_mut().for_each(Step::strip_data);
                 }
                 let mut page = page_of(data, has_more);
-                set_entity_cursor(&mut page, |step| (step.created_at, &step.step_id.0));
+                page.cursor = page.data.last().map(|step| step.step_id.0.clone());
                 Ok(ClientResult::Steps(page))
             }
             ClientCall::EventsListByCorrelationId(input) => {
@@ -372,7 +372,7 @@ impl Db {
                 let (values, has_more) = self
                     .entity_page(
                         &format!("{} FROM workflow.workflow_hooks h", sql::hook_object(true)),
-                        (None, "h.hook_id"),
+                        "h.hook_id",
                         Some(filter),
                         &pagination,
                         DEFAULT_PAGE_LIMIT,
@@ -443,7 +443,7 @@ impl Db {
         let (values, has_more) = self
             .entity_page(
                 &format!("{} FROM workflow.workflow_runs r", sql::run_object(true)),
-                (None, "r.id"),
+                "r.id",
                 Some(filter),
                 &input.pagination,
                 RUNS_PAGE_LIMIT,
@@ -464,14 +464,13 @@ impl Db {
     }
 
     /// A page of an entity table in descending order unless asked otherwise,
-    /// and whether more follow. It is ordered by ID and paged with bare IDs,
-    /// or, for a table with a `time`, ordered by `(time, id)` and paged with
-    /// `<ISO time>|<id>` cursors. The database compares a cursor's ID and
-    /// orders the rows by the ID column's one collation, so they agree.
+    /// and whether more follow. It is ordered by ID and its cursors are bare
+    /// IDs. The database compares a cursor's ID and orders the rows by the ID
+    /// column's one collation, so they agree.
     async fn entity_page(
         &self,
         select: &str,
-        (time, id): (Option<&str>, &str),
+        id: &str,
         filter: Option<Sql>,
         pagination: &PaginationOptions,
         default_limit: u32,
@@ -491,26 +490,11 @@ impl Db {
             None => sql.push("true"),
         };
         let cursor = pagination.cursor.as_deref();
-        if let Some(time) = time {
-            if let Some((at, cursor_id)) = parse_entity_cursor(cursor) {
-                sql.push(&format!(" AND ({time} {op} ")).time(at);
-                if let Some(cursor_id) = cursor_id {
-                    sql.push(&format!(" OR ({time} = "))
-                        .time(at)
-                        .push(&format!(" AND {id} {op} "))
-                        .text(cursor_id)
-                        .push(")");
-                }
-                sql.push(")");
-            }
-            sql.push(&format!(" ORDER BY {time} {direction}, "));
-        } else {
-            if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
-                sql.push(&format!(" AND {id} {op} ")).text(cursor);
-            }
-            sql.push(" ORDER BY ");
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            sql.push(&format!(" AND {id} {op} ")).text(cursor);
         }
-        sql.push(&format!("{id} {direction} LIMIT ")).int(limit + 1);
+        sql.push(&format!(" ORDER BY {id} {direction} LIMIT "))
+            .int(limit + 1);
         let mut values = self.objects(sql).await?;
         let has_more = values.len() as i64 > limit;
         values.truncate(limit as usize);
@@ -630,23 +614,6 @@ fn page_of<T>(data: Vec<T>, has_more: bool) -> PaginatedResponse<T> {
         has_more,
         page_info: None,
     }
-}
-
-/// Sets a page's cursor to its last item's.
-fn set_entity_cursor<T>(page: &mut PaginatedResponse<T>, key: impl Fn(&T) -> (Timestamp, &str)) {
-    page.cursor = page.data.last().map(|last| {
-        let (at, id) = key(last);
-        format!("{}|{id}", crate::wire::format_iso(at.0))
-    });
-}
-
-/// A `<ISO time>|<id>` cursor's time and ID.
-fn parse_entity_cursor(cursor: Option<&str>) -> Option<(i64, Option<&str>)> {
-    let cursor = cursor.filter(|cursor| !cursor.is_empty())?;
-    let mut parts = cursor.split('|');
-    let time = crate::wire::parse_iso(parts.next()?)?;
-    let id = parts.next().filter(|id| !id.is_empty());
-    Some((time, id))
 }
 
 /// An events cursor: `key:<eventId>`.
