@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use graphile_worker::WorkerUtils;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::sync::oneshot;
@@ -32,8 +31,8 @@ use super::retention::Retention;
 use super::runner::{Runner, RunnerOptions};
 use super::store::Db;
 use super::{
-    Config, analytics, events_feed, loopback, notify, queue, retention, schema, sql, store,
-    streamer,
+    Config, analytics, events_feed, graphile_migrate, loopback, notify, queue, retention, schema,
+    sql, store, streamer,
 };
 use crate::Error;
 use crate::handlers::FLOW_PATH;
@@ -473,13 +472,9 @@ impl PostgresWorld {
             config.get_encryption_key_for_run.as_ref(),
         )?;
         let connections = Connections::open(&config).await?;
-        WorkerUtils::new(
-            connections.direct().clone(),
-            config.graphile_schema.as_str(),
-        )
-        .migrate()
-        .await
-        .map_err(|error| Error::new(format!("migrate Graphile Worker's tables: {error}")))?;
+        graphile_migrate::migrate(connections.direct(), &config.graphile_schema)
+            .await
+            .map_err(|error| Error::new(format!("migrate Graphile Worker's tables: {error}")))?;
         let storage = Storage::new(&config, keys, connections)?;
         let queue_key = queue_key(&storage.db.queries, &config.schema)
             .await
