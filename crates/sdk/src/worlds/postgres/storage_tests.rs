@@ -189,6 +189,49 @@ async fn hooks_are_listed_by_id_without_disposed_and_unavailable_ones() {
     drop_storage(world).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn steps_are_listed_by_id_as_world_postgres_lists_them() {
+    let Some(url) = database_url() else {
+        return;
+    };
+    let world = open(&url, "list_steps", Config::default()).await;
+    let [run, other, ..] = RUNS;
+    for run in [run, other] {
+        create_run(&world, NOW, run, "w").await;
+    }
+    // Created in another order than their IDs', two at a time.
+    for (index, step) in ["step_d", "step_B", "step_a", "step_10", "step_9", "step_c"]
+        .into_iter()
+        .enumerate()
+    {
+        let data = json!({"stepName": "s", "input": "AQID"});
+        // A step's ID is its own among all runs'.
+        for (run, step) in [(run, step.to_owned()), (other, format!("{step}_other"))] {
+            let event = json!({"eventType": "step_created", "specVersion": 9, "correlationId": step, "data": data});
+            create(&world, NOW + index as i64 / 2, run, event).await;
+        }
+    }
+    let (all, _, _) = page(&world, "steps.list", json!({ "runId": run })).await;
+    assert_eq!(all.len(), 6);
+    for collation in ["default", "en-x-icu"] {
+        if !collate(&world, "workflow_steps", "step_id", collation).await {
+            continue;
+        }
+        for run in [run, "wrun_none"] {
+            lists_as(
+                &world,
+                "steps.list",
+                json!({ "runId": run }),
+                "workflow_steps",
+                "step_id",
+                &format!("run_id = '{run}'"),
+            )
+            .await;
+        }
+    }
+    drop_storage(world).await;
+}
+
 /// Asserts that a list answers what world-postgres's query selects: the
 /// rows of `filter` after the cursor, ordered by ID, each page's cursor its
 /// last ID.
@@ -200,7 +243,11 @@ async fn lists_as(
     id: &str,
     filter: &str,
 ) {
-    let default_order = if method == "runs.list" { "desc" } else { "asc" };
+    let default_order = if method == "hooks.list" {
+        "asc"
+    } else {
+        "desc"
+    };
     for order in [None, Some("asc"), Some("desc")] {
         let direction = order.unwrap_or(default_order);
         let op = if direction == "asc" { ">" } else { "<" };
@@ -247,6 +294,11 @@ async fn page(world: &Storage, method: &str, input: Value) -> (Vec<String>, Opti
     match world.client_call(Timestamp(NOW + 100), call).await.unwrap() {
         ClientResult::Runs(page) => (
             page.data.into_iter().map(|run| run.run_id.0).collect(),
+            page.cursor,
+            page.has_more,
+        ),
+        ClientResult::Steps(page) => (
+            page.data.into_iter().map(|step| step.step_id.0).collect(),
             page.cursor,
             page.has_more,
         ),
