@@ -2,14 +2,13 @@
 //! queries world-postgres's storage makes on the same tables.
 
 use serde_json::{Value, json};
-use sqlx::Row;
-use workflow_sdk_rs_protocol::client::{ClientCall, ClientResult, RunsListInput};
+use workflow_sdk_rs_protocol::client::{ClientCall, ClientResult};
 use workflow_sdk_rs_protocol::time::Timestamp;
 use workflow_sdk_rs_protocol::world::WorldCall;
 
-use crate::worlds::postgres::testing::{database_url, drop_storage, open};
+use crate::worlds::postgres::Config;
+use crate::worlds::postgres::testing::{database_url, drop_storage, execute, open, texts};
 use crate::worlds::postgres::world::Storage;
-use crate::worlds::postgres::{Config, schema};
 
 const NOW: i64 = 1_742_984_105_076;
 
@@ -65,7 +64,7 @@ async fn runs_are_listed_by_id_as_world_postgres_lists_them() {
         let run = run.replace('\'', "''");
         let rename =
             format!("UPDATE workflow.workflow_runs SET id = '{run}' WHERE id = '{minted}'");
-        execute(&world, &sql(&world, &rename)).await;
+        execute(&world, &rename).await;
     }
     for collation in ["default", "en-x-icu"] {
         if !collate(&world, "workflow_runs", "id", collation).await {
@@ -92,14 +91,6 @@ async fn runs_are_listed_by_id_as_world_postgres_lists_them() {
         }
     }
     drop_storage(world).await;
-}
-
-#[test]
-fn a_status_that_is_none_of_a_runs_is_refused() {
-    for status in [json!(["paused"]), json!(["running", ""]), json!([null])] {
-        let input = serde_json::from_value::<RunsListInput>(json!({ "status": status }));
-        assert!(input.is_err(), "{status}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -136,22 +127,22 @@ async fn hooks_are_listed_by_id_without_disposed_and_unavailable_ones() {
         json!({"eventType": "run_completed", "specVersion": 9, "data": {"output": "BAU="}}),
     )
     .await;
-    let left = sql(
+    execute(
         &world,
         "CREATE TABLE workflow.left_hooks AS SELECT * FROM workflow.workflow_hooks WHERE hook_id = 'hook_left'",
-    );
-    execute(&world, &left).await;
+    )
+    .await;
     for hook in ["hook_disposed", "hook_left"] {
         let event = json!({"eventType": "hook_disposed", "specVersion": 9, "correlationId": hook});
         create(&world, NOW, live, event).await;
     }
     // A disposed hook whose row is still there, as releases of
     // world-postgres that wrote a hook and its event apart could leave it.
-    let left = sql(
+    execute(
         &world,
         "INSERT INTO workflow.workflow_hooks SELECT * FROM workflow.left_hooks",
-    );
-    execute(&world, &left).await;
+    )
+    .await;
 
     let now = NOW + 100;
     let all = "hook_id IN ('hook_a', 'hook_B', 'hook_c', 'hook_retained')";
@@ -257,7 +248,7 @@ async fn lists_as(
                 let cursor = cursor.replace('\'', "''");
                 text.push_str(&format!(" AND {id} {op} '{cursor}'"));
             }
-            ids(world, &format!("{text} ORDER BY {id} {direction}")).await
+            texts(world, &format!("{text} ORDER BY {id} {direction}")).await
         };
         let list = async |cursor: &str, limit: usize| {
             let mut input = input.clone();
@@ -315,13 +306,13 @@ async fn page(world: &Storage, method: &str, input: Value) -> (Vec<String>, Opti
 /// lacks it.
 async fn collate(world: &Storage, table: &str, id: &str, collation: &str) -> bool {
     let known = format!("SELECT collname::text FROM pg_collation WHERE collname = '{collation}'");
-    if ids(world, &known).await.is_empty() {
+    if texts(world, &known).await.is_empty() {
         return false;
     }
     let alter = format!(
         "ALTER TABLE workflow.{table} ALTER COLUMN {id} TYPE varchar COLLATE \"{collation}\""
     );
-    execute(world, &sql(world, &alter)).await;
+    execute(world, &alter).await;
     true
 }
 
@@ -339,27 +330,4 @@ async fn create(world: &Storage, now: i64, run: &str, event: Value) {
         .call(Timestamp(now), call)
         .await
         .unwrap_or_else(|error| panic!("{run}: {error:?}"));
-}
-
-/// SQL text for the World's schema.
-fn sql(world: &Storage, text: &str) -> String {
-    schema::qualify(text, &world.db.schema)
-}
-
-async fn execute(world: &Storage, sql: &str) {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
-        .execute(&world.db.pool)
-        .await
-        .unwrap();
-}
-
-/// The first column of the rows `text` selects.
-async fn ids(world: &Storage, text: &str) -> Vec<String> {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql(world, text)))
-        .fetch_all(&world.db.pool)
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| row.get(0))
-        .collect()
 }

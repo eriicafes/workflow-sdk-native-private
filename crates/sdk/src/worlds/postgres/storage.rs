@@ -429,6 +429,8 @@ impl Db {
             if statuses.is_empty() {
                 return Ok(PaginatedResponse::default());
             }
+            // Compared as the enum, so the index on it serves the list: a
+            // text array would need a cast of the column.
             filter.push(" AND r.status IN (");
             for (index, status) in statuses.iter().enumerate() {
                 if index > 0 {
