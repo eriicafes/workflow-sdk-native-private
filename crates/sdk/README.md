@@ -152,6 +152,15 @@ and returns `None` once the stream is closed, and the reader is a
 `workflow::stream`, and the crate root re-exports its types. Readers and writers refuse workflow
 code, which replays.
 
+A reader of values goes on after a failed read, from the value after the
+last one it returned, as the SDK's does. These variables bound how often,
+with the SDK's defaults:
+
+| Variable | Default | |
+| --- | --- | --- |
+| `WORKFLOW_FRAMED_STREAM_MAX_RECONNECTS` | 50 | The failed reads in a row a reader goes on after. |
+| `WORKFLOW_FRAMED_STREAM_MAX_TOTAL_RECONNECTS` | 1000 | The failed reads one reader goes on after. |
+
 ```rust
 let options = ReadOptions::new().namespace("progress");
 let mut progress = run.get_readable::<u32>(options)?;

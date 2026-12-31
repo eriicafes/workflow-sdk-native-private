@@ -656,7 +656,7 @@ pub(crate) fn world_failure(error: WorldError) -> Error {
 
 /// The Workflow SDK's error a World's sentinel names, for a World that
 /// names none itself.
-fn sentinel_name(sentinel: &str) -> Option<&'static str> {
+pub(crate) fn sentinel_name(sentinel: &str) -> Option<&'static str> {
     Some(match sentinel {
         "run_not_found" => "WorkflowRunNotFoundError",
         "hook_not_found" => "HookNotFoundError",
