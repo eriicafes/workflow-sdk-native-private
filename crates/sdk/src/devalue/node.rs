@@ -17,6 +17,10 @@ const NEGATIVE_INFINITY: i64 = -5;
 const NEGATIVE_ZERO: i64 = -6;
 const SPARSE: i64 = -7;
 
+/// The longest sparse array read, as the Workflow SDK's. Every hole takes
+/// room here, however short the payload.
+const MAX_SPARSE_ARRAY_LENGTH: i64 = 100_000;
+
 /// A devalue value.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Node {
@@ -340,7 +344,7 @@ impl Hydrator {
         let length = rest
             .first()
             .and_then(|raw| reference_index(raw).ok())
-            .filter(|length| (0..1 << 24).contains(length))
+            .filter(|length| (0..=MAX_SPARSE_ARRAY_LENGTH).contains(length))
             .ok_or_else(|| Error::invalid("sparse array length"))?;
         let mut items = vec![Node::Undefined; length as usize];
         for pair in rest[1..].chunks(2) {
@@ -732,5 +736,15 @@ mod tests {
         );
         assert_eq!(parse("-1").unwrap(), Node::Undefined);
         assert!(parse("[[0]]").is_err());
+    }
+
+    #[test]
+    fn sparse_arrays_stop_at_the_sdk_length() {
+        let Node::Array(items) = parse(r#"[[-7,100000,2,1],"a"]"#).unwrap() else {
+            panic!("not an array");
+        };
+        assert_eq!(items.len(), 100_000);
+        assert_eq!(items[2], Node::String("a".into()));
+        assert!(parse("[[-7,100001]]").is_err());
     }
 }
