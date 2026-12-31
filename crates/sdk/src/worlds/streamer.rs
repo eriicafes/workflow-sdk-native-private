@@ -32,6 +32,20 @@ pub trait Streams: Send + Sync {
         input: StreamsGetChunksInput,
     ) -> BoxFuture<'_, Result<StreamChunksResponse, WorldError>>;
 
+    /// Reads the page after `input`'s cursor for a reader that reads the
+    /// whole stream. It is [`get_chunks`](Streams::get_chunks) with a page
+    /// size of the World's choice: more chunks than its default page, so the
+    /// reader makes fewer calls, while they are small. `None`, the default,
+    /// means the World has no such page, and the reader calls `get_chunks`.
+    #[doc(hidden)]
+    fn get_following_chunks(
+        &self,
+        input: &StreamsGetChunksInput,
+    ) -> Option<BoxFuture<'_, Result<StreamChunksResponse, WorldError>>> {
+        let _ = input;
+        None
+    }
+
     /// Reads a stream's last index and whether it is closed.
     fn get_info(
         &self,

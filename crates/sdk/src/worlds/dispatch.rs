@@ -230,9 +230,10 @@ pub(crate) async fn client_call(
 /// each with an inherent method of the member's signature that serves it:
 /// `write_session` (a plain function, `Streams::create_write_session`),
 /// `get_many` (`Runs::get_many`), `wait_for_terminal_status`
-/// (`Runs::wait_for_terminal_status`), `cancel_many` (`Runs::cancel_many`)
-/// and `subscribe` (`Events::subscribe`), such as
-/// `serve_namespaces!(MyWorld, wait_for_terminal_status = wait_run)`.
+/// (`Runs::wait_for_terminal_status`), `cancel_many` (`Runs::cancel_many`),
+/// `subscribe` (`Events::subscribe`) and `following_chunks` (which takes
+/// the input by value and always answers, `Streams::get_following_chunks`),
+/// such as `serve_namespaces!(MyWorld, wait_for_terminal_status = wait_run)`.
 ///
 /// Naming `get_many`, `cancel_many` or `subscribe` sets the matching flag
 /// of the World's features, `get_many`, `cancel_many` or `events_feed`,
@@ -254,6 +255,7 @@ macro_rules! serve_namespaces {
         $(, wait_for_terminal_status = $wait_for_terminal_status:ident)?
         $(, cancel_many = $cancel_many:ident $(if $cancel_many_listed:ident)?)?
         $(, subscribe = $subscribe:ident $(if $subscribe_listed:ident)?)?
+        $(, following_chunks = $following_chunks:ident)?
     ) => {
         impl $world {
             /// `features` with the flags of the batch and feed members this
@@ -622,6 +624,19 @@ macro_rules! serve_namespaces {
                     }
                 })
             }
+            $(
+                fn get_following_chunks(
+                    &self,
+                    input: &crate::worlds::StreamsGetChunksInput,
+                ) -> Option<
+                    crate::worlds::BoxFuture<
+                        '_,
+                        Result<crate::worlds::StreamChunksResponse, crate::worlds::WorldError>,
+                    >,
+                > {
+                    Some(self.$following_chunks(input.clone()))
+                }
+            )?
             fn get_info(
                 &self,
                 input: crate::worlds::StreamsGetInfoInput,

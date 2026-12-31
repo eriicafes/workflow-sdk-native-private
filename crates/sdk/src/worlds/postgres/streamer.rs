@@ -29,7 +29,7 @@ use workflow_sdk_rs_protocol::client::{
 };
 use workflow_sdk_rs_protocol::payload::Payload;
 
-use super::codec::Sql;
+use super::codec::{Sql, literal};
 use super::notify::{Note, Notifications};
 use super::retention::STREAM_TOPIC;
 use super::store::{Db, Fail, Session};
@@ -37,6 +37,15 @@ use crate::worlds::streamer::WriterPosition;
 
 /// The page size of `streams.getChunks` when the call names none.
 const CHUNKS_PAGE_LIMIT: u32 = 100;
+
+/// The most chunks of a page that a reader goes on with: the most that the
+/// Workflow SDK's `streams.getChunks` answers.
+const FOLLOWING_PAGE_LIMIT: u32 = 1000;
+
+/// The most bytes of a page of more than [`CHUNKS_PAGE_LIMIT`] chunks. It is
+/// what a stream's writer sends at once, so the page a slow reader holds
+/// stays small.
+const FOLLOWING_PAGE_BYTES: i64 = 1 << 20;
 
 /// The longest a read of a stream's chunks waits for one.
 pub(super) const MAX_STREAM_WAIT: Duration = Duration::from_secs(30);
@@ -267,13 +276,42 @@ pub(super) async fn info(db: &Db, name: &str) -> Result<StreamInfoResponse, Fail
     })
 }
 
+/// How many chunks a page holds.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PageSize {
+    /// The most chunks.
+    limit: i64,
+    /// How many of them the page holds whatever their size. The ones past
+    /// those must keep it within [`FOLLOWING_PAGE_BYTES`].
+    of_any_size: i64,
+}
+
+impl PageSize {
+    /// The page of a reader that goes on from a full one. It holds the
+    /// default page's chunks at least, and no more than those once they pass
+    /// [`FOLLOWING_PAGE_BYTES`].
+    pub(super) const FOLLOWING: PageSize = PageSize {
+        limit: FOLLOWING_PAGE_LIMIT as i64,
+        of_any_size: CHUNKS_PAGE_LIMIT as i64,
+    };
+
+    /// The page a call asks for: its limit, whatever the chunks' size.
+    pub(super) fn asked(input: &StreamsGetChunksInput) -> PageSize {
+        let limit = i64::from(input.limit.unwrap_or(CHUNKS_PAGE_LIMIT).max(1));
+        PageSize {
+            limit,
+            of_any_size: limit,
+        }
+    }
+}
+
 /// `streams.getChunks`: the chunks after the cursor, or from `startIndex`
 /// without one, a negative index counting from the stream's end.
 pub(super) async fn read(
     db: &Db,
     input: &StreamsGetChunksInput,
+    size: PageSize,
 ) -> Result<StreamChunksResponse, Fail> {
-    let limit = i64::from(input.limit.unwrap_or(CHUNKS_PAGE_LIMIT).max(1));
     let cursor = input
         .cursor
         .as_deref()
@@ -307,23 +345,18 @@ pub(super) async fn read(
     match &place {
         // The stream's end, if it has one, is past the place.
         Some(place) => {
-            sql.push("SELECT ''::text AS place, false AS ended, id, data, eof FROM workflow.workflow_stream_chunks WHERE stream_id = ")
-                .text(&input.name)
-                .push(" AND id > ")
-                .text(&place.id)
-                .push(" ORDER BY id LIMIT ")
-                .int(limit + 1);
+            let start = "''::text AS place, false AS ended, ";
+            push_page(&mut sql, start, &input.name, size, &literal(&place.id));
         }
         None => {
             sql.push(
                 "SELECT place.id::text AS place, place.ended, page.id, page.data, page.eof FROM (",
             );
             push_place(&mut sql, &input.name, after, base);
-            sql.push(") place LEFT JOIN LATERAL (SELECT id, data, eof FROM workflow.workflow_stream_chunks WHERE stream_id = ")
-                .text(&input.name)
-                .push(" AND id > place.id AND NOT place.ended ORDER BY id LIMIT ")
-                .int(limit + 1)
-                .push(") page ON true ORDER BY page.id");
+            sql.push(") place LEFT JOIN LATERAL (");
+            let after = "place.id AND NOT place.ended";
+            push_page(&mut sql, "", &input.name, size, after);
+            sql.push(") page ON true ORDER BY page.id");
         }
     }
     let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
@@ -346,6 +379,7 @@ pub(super) async fn read(
     let mut data = Vec::new();
     let mut last_id = None;
     let mut has_more = false;
+    let mut bytes_read = 0;
     for row in &rows {
         // A place with no rows after it has one row, without any.
         let Some(id) = row.try_get::<Option<String>, _>("id")? else {
@@ -355,11 +389,17 @@ pub(super) async fn read(
             done = true;
             break;
         }
-        if data.len() as i64 == limit {
+        let count = data.len() as i64;
+        if count == size.limit {
             has_more = true;
             break;
         }
         let bytes: Vec<u8> = row.try_get("data")?;
+        bytes_read += bytes.len() as i64;
+        if count >= size.of_any_size && bytes_read > FOLLOWING_PAGE_BYTES {
+            has_more = true;
+            break;
+        }
         data.push(StreamChunk {
             index: (base + data.len() as i64) as u64,
             data: Payload::from(bytes),
@@ -398,6 +438,34 @@ pub(super) async fn read(
     })
 }
 
+/// Appends the read of a page's rows in order: those the page holds and the
+/// one it stops at, which tells that there are more. `after` is the SQL of the
+/// ID they go on after, and of what else holds for them. `columns` come before
+/// the rows' own.
+fn push_page(sql: &mut Sql, columns: &str, name: &str, size: PageSize, after: &str) {
+    let bounded = size.of_any_size < size.limit;
+    sql.push("SELECT ").push(columns);
+    if bounded {
+        // Sizes are read from the rows' headers, so only the page's chunks
+        // are fetched and sent.
+        sql.push("id, data, eof FROM (SELECT id, data, eof, row_number() OVER chunks AS nth, sum(octet_length(data)) OVER chunks - octet_length(data) AS bytes_before FROM workflow.workflow_stream_chunks WHERE stream_id = ");
+    } else {
+        sql.push("id, data, eof FROM workflow.workflow_stream_chunks WHERE stream_id = ");
+    }
+    sql.text(name).push(" AND id > ").push_raw(after);
+    if bounded {
+        sql.push(" WINDOW chunks AS (ORDER BY id ROWS UNBOUNDED PRECEDING)");
+    }
+    sql.push(" ORDER BY id LIMIT ").int(size.limit + 1);
+    if bounded {
+        sql.push(") sized WHERE nth <= ")
+            .int(size.of_any_size + 1)
+            .push(" OR bytes_before <= ")
+            .int(FOLLOWING_PAGE_BYTES)
+            .push(" ORDER BY id");
+    }
+}
+
 /// Appends the walk that finds where a page of a stream starts: the ID of
 /// the chunk the page goes on after, which is `after` or the last of the
 /// first `skip`, and whether the stream ended before it. The ID is `NULL`
@@ -433,6 +501,7 @@ pub(super) async fn read_waiting(
     db: &Db,
     notifications: &Notifications,
     input: &StreamsGetChunksInput,
+    size: PageSize,
 ) -> Result<StreamChunksResponse, Fail> {
     let wait = input
         .wait
@@ -441,7 +510,7 @@ pub(super) async fn read_waiting(
     let deadline = tokio::time::Instant::now() + wait;
     let mut receiver = notifications.subscribe();
     loop {
-        let page = read(db, input).await?;
+        let page = read(db, input, size).await?;
         let now = tokio::time::Instant::now();
         if !page.data.is_empty() || page.done || now >= deadline {
             return Ok(page);

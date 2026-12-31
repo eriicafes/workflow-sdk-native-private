@@ -127,7 +127,17 @@ impl Pager {
             limit: None,
             wait: Some(Millis(wait.as_millis() as u64)),
         };
-        let page = get_chunks(self.world.as_ref(), input).await?;
+        // A page after a full one can hold more chunks than the first, where
+        // the World has such pages. The first stays small, so its chunks
+        // come at once.
+        let following = match &input.cursor {
+            Some(_) => self.world.streams().get_following_chunks(&input),
+            None => None,
+        };
+        let page = match following {
+            Some(page) => page.await?,
+            None => get_chunks(self.world.as_ref(), input).await?,
+        };
         if let Some(last) = page.data.last() {
             self.next = last.index as i64 + 1;
         }

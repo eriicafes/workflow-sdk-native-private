@@ -11,7 +11,10 @@ use workflow_sdk_rs_protocol::ids::RunId;
 use workflow_sdk_rs_protocol::time::Timestamp;
 use workflow_sdk_rs_protocol::world::{StreamsWriteMultiInput, WorldCall};
 
-use super::{CHUNKS_PAGE_LIMIT, PLACE_AGE, append, read};
+use super::{
+    CHUNKS_PAGE_LIMIT, FOLLOWING_PAGE_BYTES, FOLLOWING_PAGE_LIMIT, PLACE_AGE, PageSize, append,
+    read,
+};
 use crate::worlds::postgres::Config;
 use crate::worlds::postgres::store::Db;
 use crate::worlds::postgres::testing::{database_url, drop_storage, open};
@@ -270,6 +273,97 @@ async fn reads_answer_what_a_scan_of_the_whole_stream_does() {
     drop_storage(world).await;
 }
 
+/// The page a reader goes on with holds as many chunks as fit its limits, at
+/// least a default page's, and the pages of a stream hold its chunks once.
+#[tokio::test(flavor = "multi_thread")]
+async fn following_pages_hold_the_chunks_that_fit() {
+    let Some(url) = database_url() else {
+        return;
+    };
+    let world = open(&url, "following", Config::default()).await;
+    let db = &world.db;
+    let bytes = FOLLOWING_PAGE_BYTES as usize;
+    let default = CHUNKS_PAGE_LIMIT as usize;
+    let most = FOLLOWING_PAGE_LIMIT as usize;
+    // The first 100 chunks take `fill` bytes, which the 101st completes.
+    let fill = default * 1000;
+    let sizes: [Vec<usize>; 12] = [
+        vec![],
+        vec![1; default],
+        vec![1; most - 1],
+        vec![1; most],
+        vec![1; most + 1],
+        vec![1; 2500],
+        vec![bytes / most; 2 * most],
+        vec![bytes / most + 1; 2 * most],
+        vec![20_000; 350],
+        // Large chunks after small ones.
+        [vec![1; default + 50], vec![700_000; 5], vec![1; 20]].concat(),
+        // A page of exactly the most bytes, and one byte more.
+        [vec![1000; default], vec![bytes - fill, 0, 1, 1]].concat(),
+        [vec![1000; default], vec![bytes - fill + 1, 1]].concat(),
+    ];
+    for (case, sizes) in sizes.iter().enumerate() {
+        for close in [false, true] {
+            let name = format!("following-{case}-{close}");
+            let stored: Vec<Vec<u8>> = sizes
+                .iter()
+                .enumerate()
+                .map(|(index, size)| vec![index as u8; *size])
+                .collect();
+            for chunks in stored.chunks(500) {
+                let chunks: Vec<_> = chunks.iter().cloned().map(Into::into).collect();
+                let written = append(db, "wrun_1", &name, &chunks, false, None).await;
+                assert!(written.is_ok());
+            }
+            if close {
+                let closed = append(db, "wrun_1", &name, &[], true, None).await;
+                assert!(closed.is_ok());
+            }
+            for forget in [false, true] {
+                let mut input = StreamsGetChunksInput {
+                    name: name.clone(),
+                    ..Default::default()
+                };
+                let mut next = 0;
+                loop {
+                    if forget {
+                        // The page then finds its place by a walk.
+                        db.places.0.lock().unwrap().places.clear();
+                    }
+                    let Ok(page) = read(db, &input, PageSize::FOLLOWING).await else {
+                        panic!("{name}: {input:?} failed");
+                    };
+                    let mut end = next;
+                    let mut taken = 0;
+                    while end < sizes.len()
+                        && end - next < most
+                        && (end - next < default || taken + sizes[end] <= bytes)
+                    {
+                        taken += sizes[end];
+                        end += 1;
+                    }
+                    assert_eq!(page.data.len(), end - next, "{name} from {next}");
+                    for (chunk, index) in page.data.iter().zip(next..) {
+                        assert_eq!(chunk.index, index as u64);
+                        assert!(chunk.data.as_bytes() == stored[index], "{name}: {index}");
+                    }
+                    assert_eq!(page.has_more, end < sizes.len(), "{name} from {next}");
+                    assert_eq!(page.cursor.is_some(), page.has_more);
+                    assert_eq!(page.done, close && !page.has_more);
+                    next = end;
+                    if !page.has_more {
+                        break;
+                    }
+                    input.cursor = page.cursor;
+                }
+                assert_eq!(next, sizes.len());
+            }
+        }
+    }
+    drop_storage(world).await;
+}
+
 /// A row stored before a place that reads and writes go on from, which a
 /// writer that doesn't take the stream's lock can store, is taken into
 /// account once the place is too old.
@@ -410,7 +504,7 @@ async fn readers_see_the_end_after_every_chunk_of_concurrent_writers() {
 /// Reads a page and asserts it is the one a scan answers.
 async fn compare(db: &Db, input: &StreamsGetChunksInput, context: &str) -> StreamChunksResponse {
     let expected = read_by_scanning(db, input).await;
-    let Ok(page) = read(db, input).await else {
+    let Ok(page) = read(db, input, PageSize::asked(input)).await else {
         panic!("{context}: {input:?} failed");
     };
     assert_eq!(page, expected, "{context}: {input:?}");
