@@ -291,6 +291,25 @@ fn count(raw: &str) -> Option<u32> {
     (n.is_finite() && n.fract() == 0.0).then(|| n.clamp(0.0, f64::from(u32::MAX)) as u32)
 }
 
+/// Reads a limit of at least 1 as the Workflow SDK's `envNumber` does: one
+/// that isn't set is the default, and one that is no integer is too, with a
+/// warning.
+fn limit(name: &str, raw: Option<String>, default: u32) -> u32 {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return default;
+    };
+    count(&raw).map_or_else(
+        || {
+            warn_once(
+                &raw,
+                &format!("Ignoring {name}: not a finite integer; using default"),
+            );
+            default
+        },
+        |limit| limit.max(1),
+    )
+}
+
 /// How often a stream's reader reads again after failed reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ReconnectLimits {
@@ -300,23 +319,20 @@ pub(crate) struct ReconnectLimits {
     pub(crate) total: u32,
 }
 
-/// The reconnect limits, as the environment sets them.
-pub(crate) fn reconnects() -> ReconnectLimits {
-    reconnects_from(|name| std::env::var(name).ok())
-}
+impl ReconnectLimits {
+    /// The Workflow SDK's `FRAMED_STREAM_MAX_RECONNECTS` and
+    /// `FRAMED_STREAM_MAX_TOTAL_RECONNECTS`, or what their environment
+    /// variables set.
+    pub(crate) fn from_env() -> Self {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
 
-/// The Workflow SDK's `FRAMED_STREAM_MAX_RECONNECTS` and
-/// `FRAMED_STREAM_MAX_TOTAL_RECONNECTS`, unless the variables `var` reads
-/// set others, which are at least 1.
-fn reconnects_from(var: impl Fn(&str) -> Option<String>) -> ReconnectLimits {
-    let limit = |name: &str, default| {
-        var(name)
-            .and_then(|raw| count(&raw))
-            .map_or(default, |limit| limit.max(1))
-    };
-    ReconnectLimits {
-        consecutive: limit("WORKFLOW_FRAMED_STREAM_MAX_RECONNECTS", 50),
-        total: limit("WORKFLOW_FRAMED_STREAM_MAX_TOTAL_RECONNECTS", 1000),
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
+        let limit = |name: &str, default| limit(name, var(name), default);
+        ReconnectLimits {
+            consecutive: limit("WORKFLOW_FRAMED_STREAM_MAX_RECONNECTS", 50),
+            total: limit("WORKFLOW_FRAMED_STREAM_MAX_TOTAL_RECONNECTS", 1000),
+        }
     }
 }
 
@@ -339,21 +355,7 @@ impl StreamLimits {
     }
 
     fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
-        let limit = |name: &str, default: usize| {
-            let Some(raw) = var(name).filter(|raw| !raw.is_empty()) else {
-                return default;
-            };
-            count(&raw).map_or_else(
-                || {
-                    warn_once(
-                        &raw,
-                        &format!("Ignoring {name}: not a finite integer; using default"),
-                    );
-                    default
-                },
-                |n| n.max(1) as usize,
-            )
-        };
+        let limit = |name: &str, default| limit(name, var(name), default) as usize;
         StreamLimits {
             buffered_bytes: limit("WORKFLOW_STREAM_MAX_BUFFERED_BYTES", 8 << 20),
             buffered_chunks: limit("WORKFLOW_STREAM_MAX_INFLIGHT_CHUNKS", 1000),
@@ -469,7 +471,7 @@ mod tests {
             (Some("2.5"), 50, 1000),
             (Some("many"), 50, 1000),
         ] {
-            let limits = reconnects_from(|_| raw.map(str::to_owned));
+            let limits = ReconnectLimits::from_vars(|_| raw.map(str::to_owned));
             assert_eq!(limits, ReconnectLimits { consecutive, total }, "{raw:?}");
         }
     }

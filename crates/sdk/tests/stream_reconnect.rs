@@ -69,13 +69,20 @@ async fn a_reader_gives_up_after_50_failed_reads() {
 #[tokio::test(flavor = "multi_thread")]
 async fn other_failed_reads_fail_the_reader() {
     let (world, id) = world().await;
-    let expired = || WorldError {
+    // An expired stream, by its error's name or its World's sentinel.
+    let named = || WorldError {
         name: Some("StreamExpiredError".into()),
         ..world_error(WorldErrorCode::NotFound, "expired")
     };
-    let cut = world.cut(|read| read > 0, expired);
-    assert!(numbers(&cut, &id, 0).await.is_err());
-    assert_eq!(cut.reads.load(Ordering::SeqCst), 2);
+    let unnamed = || WorldError {
+        sentinel: "stream_expired".into(),
+        ..world_error(WorldErrorCode::NotFound, "expired")
+    };
+    for expired in [named, unnamed] {
+        let cut = world.cut(|read| read > 0, expired);
+        assert!(numbers(&cut, &id, 0).await.is_err());
+        assert_eq!(cut.reads.load(Ordering::SeqCst), 2);
+    }
 
     // The World answered the read that opens the stream.
     let refused = || WorldError {

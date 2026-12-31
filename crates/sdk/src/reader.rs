@@ -18,9 +18,9 @@ use workflow_sdk_rs_core::protocol::time::Millis;
 use workflow_sdk_rs_core::protocol::world::{RunsGetInput, WorldError, WorldErrorCode};
 
 use crate::argument_streams::Pipe;
-use crate::client::{Client, Run, world_failure};
+use crate::client::{Client, Run, sentinel_name, world_failure};
 use crate::devalue::{Uint8Array, Value};
-use crate::limits;
+use crate::limits::ReconnectLimits;
 use crate::telemetry::{SpanValue, stream_span};
 use crate::worlds::World;
 use crate::writer::{Marker, StreamWriter, open_writer, reduced, step_scope, user_stream_name};
@@ -124,7 +124,7 @@ impl Pager {
 
     /// Reads again after a failed read, from the chunk after the last one
     /// delivered, as the Workflow SDK's `createReconnectingFramedStream`
-    /// does, as often as [`limits::ReconnectLimits`] allows. A read
+    /// does, as often as [`ReconnectLimits`] allows. A read
     /// that counts back from the end fails, as its place isn't known.
     pub(crate) fn reconnecting(mut self) -> Self {
         self.reconnects = (self.next >= 0).then(Reconnects::default);
@@ -178,7 +178,9 @@ impl Pager {
         let Some(reconnects) = &mut self.reconnects else {
             return Err(error);
         };
-        let final_answer = error.name.as_deref() == Some("StreamExpiredError")
+        let name = error.name.as_deref();
+        let final_answer = name.or_else(|| sentinel_name(&error.sentinel))
+            == Some("StreamExpiredError")
             || (!reconnects.opened
                 && (error.code != WorldErrorCode::Internal || error.status.is_some()));
         if final_answer {
@@ -186,7 +188,7 @@ impl Pager {
         }
         reconnects.consecutive += 1;
         reconnects.total += 1;
-        let limits = limits::reconnects();
+        let limits = ReconnectLimits::from_env();
         for (count, max, kind) in [
             (reconnects.consecutive, limits.consecutive, "maximum"),
             (reconnects.total, limits.total, "maximum total"),
