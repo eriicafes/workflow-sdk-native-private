@@ -250,9 +250,8 @@ impl<'de> de::Deserializer<'de> for Node {
             return visitor.visit_string(super::node::write_plain(&self));
         }
         if name == super::VALUE_TOKEN {
-            // A `Value` reads the node whole, as its devalue text.
-            let text = super::node::write_plain(&self);
-            return visitor.visit_map(RawAccess(Some(text)));
+            // A `Value` reads the node whole.
+            return visitor.visit_map(WholeAccess(Some(self)));
         }
         let Some(tag) = name.strip_prefix(super::TYPED_PREFIX) else {
             return visitor.visit_newtype_struct(self);
@@ -591,10 +590,10 @@ impl<'de> de::VariantAccess<'de> for Node {
 }
 
 /// A node handed to a `Value` as a map of one entry: the value token and
-/// the node's devalue text.
-struct RawAccess(Option<String>);
+/// the node, which [`super::value::hand`] hands it.
+struct WholeAccess(Option<Node>);
 
-impl<'de> de::MapAccess<'de> for RawAccess {
+impl<'de> de::MapAccess<'de> for WholeAccess {
     type Error = Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
@@ -609,11 +608,11 @@ impl<'de> de::MapAccess<'de> for RawAccess {
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
-        let text = self
+        let node = self
             .0
             .take()
             .ok_or_else(|| Error::message("a value read twice"))?;
-        seed.deserialize(Node::String(text))
+        super::value::hand(node, || seed.deserialize(Node::Undefined))
     }
 }
 
