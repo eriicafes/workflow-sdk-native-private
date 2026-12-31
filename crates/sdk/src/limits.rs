@@ -291,6 +291,35 @@ fn count(raw: &str) -> Option<u32> {
     (n.is_finite() && n.fract() == 0.0).then(|| n.clamp(0.0, f64::from(u32::MAX)) as u32)
 }
 
+/// How often a stream's reader reads again after failed reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReconnectLimits {
+    /// The most in a row, without a chunk.
+    pub(crate) consecutive: u32,
+    /// The most of one reader.
+    pub(crate) total: u32,
+}
+
+/// The reconnect limits, as the environment sets them.
+pub(crate) fn reconnects() -> ReconnectLimits {
+    reconnects_from(|name| std::env::var(name).ok())
+}
+
+/// The Workflow SDK's `FRAMED_STREAM_MAX_RECONNECTS` and
+/// `FRAMED_STREAM_MAX_TOTAL_RECONNECTS`, unless the variables `var` reads
+/// set others, which are at least 1.
+fn reconnects_from(var: impl Fn(&str) -> Option<String>) -> ReconnectLimits {
+    let limit = |name: &str, default| {
+        var(name)
+            .and_then(|raw| count(&raw))
+            .map_or(default, |limit| limit.max(1))
+    };
+    ReconnectLimits {
+        consecutive: limit("WORKFLOW_FRAMED_STREAM_MAX_RECONNECTS", 50),
+        total: limit("WORKFLOW_FRAMED_STREAM_MAX_TOTAL_RECONNECTS", 1000),
+    }
+}
+
 /// What a stream writer buffers and stores at once.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StreamLimits {
@@ -428,6 +457,22 @@ fn warn_once(raw: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_limits_are_at_least_one() {
+        for (raw, consecutive, total) in [
+            (None, 50, 1000),
+            (Some(""), 50, 1000),
+            (Some("7"), 7, 7),
+            (Some("0"), 1, 1),
+            (Some("-3"), 1, 1),
+            (Some("2.5"), 50, 1000),
+            (Some("many"), 50, 1000),
+        ] {
+            let limits = reconnects_from(|_| raw.map(str::to_owned));
+            assert_eq!(limits, ReconnectLimits { consecutive, total }, "{raw:?}");
+        }
+    }
 
     #[cfg(feature = "vercel")]
     #[test]

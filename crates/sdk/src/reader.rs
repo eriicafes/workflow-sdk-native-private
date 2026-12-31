@@ -15,11 +15,12 @@ use workflow_sdk_rs_core::protocol::client::{
 };
 use workflow_sdk_rs_core::protocol::ids::RunId;
 use workflow_sdk_rs_core::protocol::time::Millis;
-use workflow_sdk_rs_core::protocol::world::{RunsGetInput, WorldError};
+use workflow_sdk_rs_core::protocol::world::{RunsGetInput, WorldError, WorldErrorCode};
 
 use crate::argument_streams::Pipe;
 use crate::client::{Client, Run, world_failure};
 use crate::devalue::{Uint8Array, Value};
+use crate::limits;
 use crate::telemetry::{SpanValue, stream_span};
 use crate::worlds::World;
 use crate::writer::{Marker, StreamWriter, open_writer, reduced, step_scope, user_stream_name};
@@ -88,6 +89,18 @@ pub(crate) struct Pager {
     cursor: Option<String>,
     next: i64,
     ended: bool,
+    reconnects: Option<Reconnects>,
+}
+
+/// How often a [`Pager`] has read again after a failed read.
+#[derive(Default)]
+struct Reconnects {
+    /// Whether a read has answered. Until one has, an answer the World
+    /// gave, and not a lost read, is final.
+    opened: bool,
+    /// Those since the last chunk.
+    consecutive: u32,
+    total: u32,
 }
 
 impl Pager {
@@ -105,7 +118,17 @@ impl Pager {
             cursor: None,
             next: start_index,
             ended: false,
+            reconnects: None,
         }
+    }
+
+    /// Reads again after a failed read, from the chunk after the last one
+    /// delivered, as the Workflow SDK's `createReconnectingFramedStream`
+    /// does, as often as [`limits::ReconnectLimits`] allows. A read
+    /// that counts back from the end fails, as its place isn't known.
+    pub(crate) fn reconnecting(mut self) -> Self {
+        self.reconnects = (self.next >= 0).then(Reconnects::default);
+        self
     }
 
     /// Reports that the stream is closed and every chunk was read.
@@ -127,7 +150,18 @@ impl Pager {
             limit: None,
             wait: Some(Millis(wait.as_millis() as u64)),
         };
-        let page = get_chunks(self.world.as_ref(), input).await?;
+        let page = loop {
+            match get_chunks(self.world.as_ref(), input.clone()).await {
+                Ok(page) => break page,
+                Err(error) => self.reconnect(error)?,
+            }
+        };
+        if let Some(reconnects) = &mut self.reconnects {
+            reconnects.opened = true;
+            if !page.data.is_empty() {
+                reconnects.consecutive = 0;
+            }
+        }
         if let Some(last) = page.data.last() {
             self.next = last.index as i64 + 1;
         }
@@ -136,6 +170,39 @@ impl Pager {
         // does.
         self.cursor = page.cursor.filter(|cursor| !cursor.is_empty());
         Ok(page.data)
+    }
+
+    /// Counts a read again after `error`, or fails with it when reading
+    /// again can't help.
+    fn reconnect(&mut self, error: WorldError) -> Result<(), WorldError> {
+        let Some(reconnects) = &mut self.reconnects else {
+            return Err(error);
+        };
+        let final_answer = error.name.as_deref() == Some("StreamExpiredError")
+            || (!reconnects.opened
+                && (error.code != WorldErrorCode::Internal || error.status.is_some()));
+        if final_answer {
+            return Err(error);
+        }
+        reconnects.consecutive += 1;
+        reconnects.total += 1;
+        let limits = limits::reconnects();
+        for (count, max, kind) in [
+            (reconnects.consecutive, limits.consecutive, "maximum"),
+            (reconnects.total, limits.total, "maximum total"),
+        ] {
+            if count > max {
+                return Err(WorldError {
+                    name: Some("StreamError".into()),
+                    message: format!(
+                        "Stream \"{}\" exceeded {kind} reconnection attempts ({max}): {}",
+                        self.name, error.message
+                    ),
+                    ..error
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -567,9 +634,14 @@ impl<T> ReaderState<T> {
         framing: Framing,
         start_index: i64,
     ) -> Self {
+        let mut pager = Pager::new(world, run_id, name, start_index);
+        // As in the Workflow SDK, a byte stream's reader doesn't reconnect.
+        if framing == Framing::Values {
+            pager = pager.reconnecting();
+        }
         ReaderState {
             source: Source::Stream(Box::new(RunStream {
-                pager: Pager::new(world, run_id, name, start_index),
+                pager,
                 deployment_id: deployment_id.filter(|id| !id.is_empty()),
                 keys: None,
             })),

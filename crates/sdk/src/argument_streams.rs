@@ -658,6 +658,9 @@ async fn copy_stream(
         stream.name,
         stream.start_index,
     );
+    if !stream.bytes {
+        pager = pager.reconnecting();
+    }
     let mut keys: Option<Option<RunKeys>> = None;
     let mut copied = 0u64;
     while !pager.ended() {
