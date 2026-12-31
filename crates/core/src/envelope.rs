@@ -132,28 +132,34 @@ pub enum Encryption<'a> {
 #[derive(Clone)]
 pub struct RunKeys {
     aes: [u8; KEY_LENGTH],
-    secret: StaticSecret,
-    public: PublicKey,
+    /// The X25519 key pair, derived on first use: only sealed payloads and
+    /// the public key need it, and it costs more than AES on a small payload.
+    pair: OnceLock<(StaticSecret, PublicKey)>,
 }
 
 impl RunKeys {
-    /// Derives a run's keys: AES-256-GCM with the key itself, and the X25519
+    /// Returns a run's keys: AES-256-GCM with the key itself, and the X25519
     /// key pair whose scalar is HKDF-SHA256 of the key.
     pub fn new(run_key: &[u8; KEY_LENGTH]) -> Self {
-        let mut scalar = [0u8; KEY_LENGTH];
-        hkdf(run_key, SCALAR_INFO, &mut scalar);
-        let secret = StaticSecret::from(scalar);
-        let public = PublicKey::from(&secret);
         RunKeys {
             aes: *run_key,
-            secret,
-            public,
+            pair: OnceLock::new(),
         }
     }
 
     /// Returns the run's public key, the one payloads are sealed to.
     pub fn public_key(&self) -> [u8; KEY_LENGTH] {
-        self.public.to_bytes()
+        self.pair().1.to_bytes()
+    }
+
+    fn pair(&self) -> &(StaticSecret, PublicKey) {
+        self.pair.get_or_init(|| {
+            let mut scalar = [0u8; KEY_LENGTH];
+            hkdf(&self.aes, SCALAR_INFO, &mut scalar);
+            let secret = StaticSecret::from(scalar);
+            let public = PublicKey::from(&secret);
+            (secret, public)
+        })
     }
 }
 
@@ -502,12 +508,13 @@ fn unseal(keys: &RunKeys, data: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
         .split_first_chunk::<KEY_LENGTH>()
         .ok_or(EnvelopeError::Decrypt)?;
     let ephemeral = PublicKey::from(*ephemeral);
-    let shared = keys.secret.diffie_hellman(&ephemeral);
+    let (secret, public) = keys.pair();
+    let shared = secret.diffie_hellman(&ephemeral);
     // WebCrypto refuses a low-order point's all-zero secret, so the core does too.
     if !shared.was_contributory() {
         return Err(EnvelopeError::KeyAgreement);
     }
-    let key = content_key(shared.as_bytes(), &ephemeral, &keys.public);
+    let key = content_key(shared.as_bytes(), &ephemeral, public);
     aes_decrypt(&key, rest)
 }
 
@@ -587,5 +594,33 @@ mod tests {
         let mut sealed = vec![0u8; KEY_LENGTH + NONCE_LENGTH + TAG_LENGTH];
         sealed[..KEY_LENGTH].fill(0);
         assert_eq!(unseal(&keys, &sealed), Err(EnvelopeError::KeyAgreement));
+    }
+
+    #[test]
+    fn the_key_pair_is_derived_on_first_use() {
+        let keys = RunKeys::new(&[7; 32]);
+        let mut entropy = Entropy::new([9; 32]);
+        let encrypted = wrap(
+            b"[1]",
+            Compression::None,
+            Encryption::Run(&keys),
+            &mut entropy,
+        );
+        assert_eq!(open(&encrypted, Some(&keys)), Ok(b"[1]".to_vec()));
+        assert!(keys.pair.get().is_none());
+        let clone = keys.clone();
+
+        let public = keys.public_key();
+        assert!(keys.pair.get().is_some());
+        let sealed = wrap(
+            b"[2]",
+            Compression::None,
+            Encryption::Sealed(&public),
+            &mut entropy,
+        );
+        for keys in [&keys, &keys.clone(), &clone] {
+            assert_eq!(open(&sealed, Some(keys)), Ok(b"[2]".to_vec()));
+            assert_eq!(keys.public_key(), public);
+        }
     }
 }
