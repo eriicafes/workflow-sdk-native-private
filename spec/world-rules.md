@@ -612,7 +612,8 @@ unset by default as in world-postgres, and `metadataRetentionMs` from its
 retention. It sets no `dataRetentionMs`: its retention sweep deletes
 the data of runs that ended `dataRetention` ago with `runs.deleteData`,
 then calls `runs.expire` for runs due by `metadataRetentionMs` or a hook's
-token retention, and stamps a run's `expiredAt` only when it deletes the
+token retention. It takes only the runs of its own app, as world-postgres's
+`inScope` decides, and stamps a run's `expiredAt` only when it deletes the
 run's data, as world-postgres's sweep does. `deleteRun` leaves the run's ID in
 `workflow_swept_runs`, and a `run` read of it answers `swept`. It answers `runs.getEncryptionKey` with
 world-postgres's run keys: HKDF-SHA256 of the root key of the newest

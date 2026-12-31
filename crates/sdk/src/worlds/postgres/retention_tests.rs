@@ -1,5 +1,7 @@
 //! The storage's retention.
 
+use std::time::Duration;
+
 use serde_json::Value;
 use workflow_sdk_rs_protocol::client::{ClientCall, ClientResult, StreamsGetChunksInput};
 use workflow_sdk_rs_protocol::ids::RunId;
@@ -182,4 +184,84 @@ async fn retention_deletes_data_then_runs_and_refuses_late_writes() {
         "{step:?}"
     );
     drop_storage(world).await;
+}
+
+/// Apps that share a database under different job prefixes keep their own
+/// retention: a sweep deletes nothing of another app's runs, also not those
+/// whose hooks' token retention has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sweep_leaves_the_runs_of_other_apps() {
+    let Some(url) = database_url() else {
+        return;
+    };
+    let day = 86_400_000;
+    let now = 1_742_984_105_076 + 30 * day;
+    let week = Some(Duration::from_millis(7 * day as u64));
+    for (name, data, metadata) in [("scope_data", week, None), ("scope_runs", None, week)] {
+        let config = Config {
+            data_retention: data,
+            metadata_retention: metadata,
+            ..Config::default()
+        };
+        let world = open(&url, name, config).await;
+        let scope = world.db.scope.clone();
+        let own = format!("'{scope}'");
+        // The run's app prefix, job prefix and deployment, and whether it is
+        // the World's app's.
+        let runs = [
+            (own.clone(), own.clone(), "postgres", true),
+            ("NULL".into(), "NULL".into(), "postgres", true),
+            ("NULL".into(), own.clone(), "postgres", true),
+            ("NULL".into(), format!("'{scope}d1_'"), "d1", true),
+            ("'other_'".into(), "'other_'".into(), "postgres", false),
+            ("NULL".into(), "'other_'".into(), "postgres", false),
+            ("NULL".into(), format!("'{scope}d1_'"), "d2", false),
+            (
+                "NULL".into(),
+                format!("'{scope}postgres_'"),
+                "postgres",
+                false,
+            ),
+        ];
+        let mut others = Vec::new();
+        let mut sql = world.db.sql();
+        for (n, (app_prefix, job_prefix, deployment, is_own)) in runs.iter().enumerate() {
+            let id = format!("wrun_01JQ8Z5K3M{n:016}");
+            sql.push(&format!(
+                "INSERT INTO workflow.workflow_runs (id, deployment_id, status, name, spec_version, input_cbor, app_prefix, job_prefix, completed_at) VALUES ('{id}', '{deployment}', 'completed', 'w', '9', '\\x00', {app_prefix}, {job_prefix}, "
+            ))
+            .time(now - 10 * day)
+            .push(&format!(
+                "); INSERT INTO workflow.workflow_hooks (run_id, hook_id, token, owner_id, project_id, environment, token_retention_until) VALUES ('{id}', 'hook_{n}', 'token_{n}', '', '', '', "
+            ))
+            .time(now - day)
+            .push("); ");
+            if !is_own {
+                others.push(id);
+            }
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
+            .execute(&world.db.pool)
+            .await
+            .unwrap();
+
+        world.sweep(Timestamp(now), None).await.unwrap();
+
+        for (what, query) in [
+            (
+                "runs with their data",
+                "SELECT id FROM workflow.workflow_runs WHERE expired_at IS NULL ORDER BY id",
+            ),
+            (
+                "hooks",
+                "SELECT run_id FROM workflow.workflow_hooks ORDER BY run_id",
+            ),
+        ] {
+            let mut sql = world.db.sql();
+            sql.push(query);
+            let left = super::ids(&world.db, sql).await.unwrap();
+            assert_eq!(left, others, "{name}: {what}");
+        }
+        drop_storage(world).await;
+    }
 }
