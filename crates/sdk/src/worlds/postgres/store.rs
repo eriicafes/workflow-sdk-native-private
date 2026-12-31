@@ -39,6 +39,7 @@ use workflow_sdk_rs_protocol::world::{LockHandoff, WorldError, WorldResult};
 use super::codec::{self, Sql};
 use super::queries::Queries;
 use super::sql;
+use super::streamer::Places;
 use crate::worlds::{BoxFuture, StoreTransaction};
 
 /// The database the World stores runs in.
@@ -56,7 +57,7 @@ pub(super) struct Db {
     pub(super) job_prefix: String,
     pub(super) limits: RulesLimits,
     /// Where reads and writes of streams came to.
-    pub(super) places: super::streamer::Places,
+    pub(super) places: Places,
 }
 
 /// A failure of the database, or a refusal that ends a call.
