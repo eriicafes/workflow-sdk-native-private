@@ -231,7 +231,7 @@ pub(super) async fn info(db: &Db, name: &str) -> Result<StreamInfoResponse, Fail
     let mut sql = db.sql();
     sql.push("SELECT (SELECT count(*) FROM workflow.workflow_stream_chunks WHERE NOT eof AND stream_id = ")
         .text(name)
-        .push(&format!(" AND ({end} IS NULL OR id < {end})) AS count, {end} IS NOT NULL AS done"));
+        .push_raw(&format!(" AND ({end} IS NULL OR id < {end})) AS count, {end} IS NOT NULL AS done"));
     let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
         .fetch_one(&db.pool)
         .await?;
@@ -274,12 +274,12 @@ pub(super) async fn read(
     let mut sql = db.sql();
     // One statement reads the chunks and whether the stream ended, so an end
     // is never seen without the chunks written before it.
-    sql.push(&format!(
+    sql.push_raw(&format!(
         "SELECT ended.done, chunks.id, chunks.data FROM (SELECT {end} IS NOT NULL AS done) ended"
     ))
     .push(" LEFT JOIN (SELECT id, data FROM workflow.workflow_stream_chunks WHERE NOT eof AND stream_id = ")
         .text(&input.name)
-        .push(&format!(" AND ({end} IS NULL OR id < {end})"));
+        .push_raw(&format!(" AND ({end} IS NULL OR id < {end})"));
     if let Some(after) = &after {
         sql.push(" AND id > ").text(after);
     }
