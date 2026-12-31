@@ -16,6 +16,7 @@
 //! does: listings, attribute writes, data deletion, stream reads and
 //! analytics.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +34,7 @@ use workflow_sdk_rs_core::rules::errors;
 
 use super::records::{Store, StoreError, StoreResult};
 use super::schema::{MIGRATIONS, SCHEMA_VERSION};
+use super::signals::Subject;
 use super::store;
 use super::store::{Fail, Limits};
 use crate::clock::Clock;
@@ -172,6 +174,10 @@ pub struct Storage {
     pub(super) db: Connection,
     pub(super) config: Settings,
     pub(super) limits: Limits,
+    /// What the writes made since the World last took it changed, whose
+    /// waiters it wakes. Every transaction that writes adds to it before it
+    /// commits.
+    pub(super) changed: BTreeSet<Subject>,
 }
 
 impl Storage {
@@ -200,7 +206,12 @@ impl Storage {
             max_events: config.max_events,
             hook_retention_days: config.hook_retention_limit.as_secs_f64() / 86_400.0,
         };
-        Ok(Storage { db, config, limits })
+        Ok(Storage {
+            db,
+            config,
+            limits,
+            changed: BTreeSet::new(),
+        })
     }
 
     /// The capabilities world-local declares for its storage. The queue's,
@@ -343,7 +354,7 @@ impl Storage {
                 db: &sqlite,
                 tag: self.config.tag.as_deref(),
             };
-            let commit = store::serve(&store, tx)?;
+            let commit = store::serve(&store, tx, &mut self.changed)?;
             if commit {
                 sqlite.commit()?;
             }

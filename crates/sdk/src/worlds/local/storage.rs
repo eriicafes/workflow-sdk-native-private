@@ -22,7 +22,8 @@ use workflow_sdk_rs_core::rules::{self, attributes, errors};
 
 use super::db::{Storage, fail_error, store_error};
 use super::records::{self, Store, StoreResult};
-use super::streamer::stream_info;
+use super::signals::Subject;
+use super::streamer::{stream_info, stream_names};
 use super::{analytics, codec, store};
 use crate::worlds::RunsGetManyInput;
 
@@ -174,17 +175,7 @@ impl Storage {
                 }))
             }
             ClientCall::StreamsList(run) => {
-                let names = self
-                    .db
-                    .prepare_cached(
-                        "SELECT DISTINCT name FROM stream_chunks WHERE run_id = ? ORDER BY name",
-                    )
-                    .and_then(|mut select| {
-                        select
-                            .query_map([&run.run_id.0], |row| row.get(0))?
-                            .collect::<Result<Vec<String>, _>>()
-                    })
-                    .map_err(|error| store_error(error.into()))?;
+                let names = stream_names(&self.db, &run.run_id.0).map_err(store_error)?;
                 Ok(ClientResult::StreamNames(names))
             }
             other => Err(errors::unimplemented(other.method())),
@@ -340,6 +331,7 @@ impl Storage {
         attributes::apply(&mut run.attributes, changes);
         run.updated_at = now;
         store.update_run(&run).map_err(store_error)?;
+        self.changed.insert(Subject::Run(run_id.to_owned()));
         tx.commit().map_err(|error| store_error(error.into()))?;
         Ok(run.attributes)
     }

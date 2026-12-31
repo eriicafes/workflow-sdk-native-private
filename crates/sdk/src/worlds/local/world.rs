@@ -1,12 +1,12 @@
 //! The Local World: its storage, served in process, and its queue.
 
 use std::collections::VecDeque;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::watch;
 use workflow_sdk_rs_core::protocol::client::{ClientCall, ClientResult, StreamsGetChunksInput};
 use workflow_sdk_rs_core::protocol::entities::{Hook, Run};
 use workflow_sdk_rs_core::protocol::event::{Event, EventType};
@@ -19,8 +19,9 @@ use workflow_sdk_rs_core::protocol::world::{
 };
 
 use super::Config;
-use super::db::{self, DEFAULT_QUEUE_CONCURRENCY, Storage, flag};
+use super::db::{self, DEFAULT_QUEUE_CONCURRENCY, Storage, flag, store_error};
 use super::queue_auth::QueueKey;
+use super::signals::{Signals, Subject, Waiter};
 use crate::Error;
 use crate::queue::{FlowRoute, MemoryQueue, QueueConfig, Target};
 use crate::worlds::streamer::deduping_write_session;
@@ -36,6 +37,10 @@ const MAX_STREAM_WAIT: Duration = Duration::from_secs(30);
 
 /// How often a waiter checks the database for another process's write.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the waiters whose polls fall together share one's answer, so
+/// thousands don't queue for the storage.
+const POLL_SHARED: Duration = Duration::from_millis(10);
 
 /// The most events a live feed reads at once.
 const FEED_PAGE: u64 = 100;
@@ -59,15 +64,10 @@ struct Inner {
     /// The time the World decides its calls by.
     clock: Clock,
     store: Mutex<Storage>,
-    /// Counts the writes this process committed, which waiters watch.
-    changes: watch::Sender<u64>,
-}
-
-/// What a waiter takes before it reads, so a write made while it reads is
-/// never missed.
-struct Mark {
-    changes: watch::Receiver<u64>,
-    version: Option<i64>,
+    /// Wakes the waiters in this process of what its writes changed.
+    signals: Arc<Signals>,
+    /// The database's version as a waiter last polled it, and when.
+    polled: Mutex<Option<(tokio::time::Instant, i64)>>,
 }
 
 impl LocalWorld {
@@ -150,7 +150,8 @@ impl LocalWorld {
                 public_url,
                 clock,
                 store: Mutex::new(store),
-                changes: watch::channel(0).0,
+                signals: Arc::default(),
+                polled: Mutex::default(),
             }),
             queue,
             temporary: None,
@@ -179,39 +180,72 @@ impl LocalWorld {
         self.inner.clock.timestamp()
     }
 
-    fn storage(&self) -> std::sync::MutexGuard<'_, Storage> {
+    /// The storage, to read. Whatever writes needs it mutable, which only
+    /// [`with_storage`](Self::with_storage) gives.
+    fn storage(&self) -> impl Deref<Target = Storage> + '_ {
+        self.lock_storage()
+    }
+
+    /// Runs `call`, which may write, on the storage, and then signals the
+    /// waiters of what it changed.
+    fn with_storage<T>(&self, call: impl FnOnce(&mut Storage) -> T) -> T {
+        let mut storage = self.lock_storage();
+        let result = call(&mut storage);
+        let changed = std::mem::take(&mut storage.changed);
+        drop(storage);
+        self.inner.signals.signal(&changed);
+        result
+    }
+
+    fn lock_storage(&self) -> std::sync::MutexGuard<'_, Storage> {
         self.inner
             .store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Signals the waiters that a write committed.
-    fn signal(&self) {
-        self.inner.changes.send_modify(|count| *count += 1);
+    /// Marks a waiter before it reads, and returns the database's version
+    /// then.
+    fn mark(&self, waiter: &mut Waiter) -> Option<i64> {
+        waiter.mark();
+        self.storage().data_version().ok()
     }
 
-    /// Takes a waiter's mark, before it reads.
-    fn mark(&self) -> Mark {
-        let mut changes = self.inner.changes.subscribe();
-        changes.borrow_and_update();
-        Mark {
-            changes,
-            version: self.storage().data_version().ok(),
+    /// The database's version, from [`POLL_SHARED`] ago at the oldest.
+    fn poll_version(&self) -> Option<i64> {
+        let mut polled = self
+            .inner
+            .polled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((at, version)) = *polled
+            && at.elapsed() < POLL_SHARED
+        {
+            return Some(version);
         }
+        let version = self.storage().data_version().ok()?;
+        *polled = Some((tokio::time::Instant::now(), version));
+        Some(version)
     }
 
-    /// Waits until a write commits after `mark`, in this process or
-    /// another, or `deadline` passes.
-    async fn wait_change(&self, mut mark: Mark, deadline: tokio::time::Instant) {
+    /// Waits until this process changes what `waiter` waits on after its
+    /// mark, another process writes anything after `version`, or `deadline`
+    /// passes.
+    async fn wait_change(
+        &self,
+        waiter: &mut Waiter,
+        version: Option<i64>,
+        deadline: tokio::time::Instant,
+    ) {
+        let mut deadline = std::pin::pin!(tokio::time::sleep_until(deadline));
         let mut poll = tokio::time::interval(POLL_INTERVAL);
         poll.tick().await;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => return,
-                _ = mark.changes.changed() => return,
+                _ = &mut deadline => return,
+                _ = waiter.changed() => return,
                 _ = poll.tick() => {
-                    if self.storage().data_version().ok() != mark.version {
+                    if self.poll_version() != version {
                         return;
                     }
                 }
@@ -231,18 +265,15 @@ impl LocalWorld {
             .map_or(Duration::ZERO, |wait| Duration::from_millis(wait.0))
             .min(MAX_STREAM_WAIT);
         let deadline = tokio::time::Instant::now() + wait;
+        let subject = Subject::Stream(input.name.clone());
+        let mut waiter = self.inner.signals.subscribe(subject);
         loop {
-            let mark = self.mark();
-            let result = self
-                .storage()
-                .client_call(self.now(), ClientCall::StreamsGetChunks(input.clone()))?;
-            let ClientResult::StreamChunks(page) = &result else {
-                unreachable!("streams.getChunks answers a page of chunks");
-            };
+            let version = self.mark(&mut waiter);
+            let page = self.storage().read_chunks(&input).map_err(store_error)?;
             if !page.data.is_empty() || page.done || tokio::time::Instant::now() >= deadline {
-                return Ok(result);
+                return Ok(ClientResult::StreamChunks(page));
             }
-            self.wait_change(mark, deadline).await;
+            self.wait_change(&mut waiter, version, deadline).await;
         }
     }
 
@@ -254,8 +285,10 @@ impl LocalWorld {
     ) -> BoxFuture<'_, Result<Run, WorldError>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + input.timeout;
+            let subject = Subject::Run(input.run_id.0.clone());
+            let mut waiter = self.inner.signals.subscribe(subject);
             loop {
-                let mark = self.mark();
+                let version = self.mark(&mut waiter);
                 let mut run = self.read_run(&input.run_id)?;
                 if run.status.is_terminal() || tokio::time::Instant::now() >= deadline {
                     if input.resolve_data.is_none() {
@@ -263,7 +296,7 @@ impl LocalWorld {
                     }
                     return Ok(run);
                 }
-                self.wait_change(mark, deadline).await;
+                self.wait_change(&mut waiter, version, deadline).await;
             }
         })
     }
@@ -273,7 +306,7 @@ impl LocalWorld {
             run_id: run_id.clone(),
             ..RunsGetInput::default()
         });
-        match self.storage().call(self.now(), call)? {
+        match self.with_storage(|storage| storage.call(self.now(), call))? {
             WorldResult::Run(run) => Ok(*run),
             _ => Err(crate::worlds::unexpected("runs.get")),
         }
@@ -289,6 +322,10 @@ impl LocalWorld {
     ) -> BoxFuture<'_, Result<Option<EventFeed>, WorldError>> {
         let feed = Feed {
             world: self.clone(),
+            waiter: self
+                .inner
+                .signals
+                .subscribe(Subject::Run(input.run_id.0.clone())),
             run_id: input.run_id,
             after: input.after_slot,
             ready: VecDeque::new(),
@@ -305,6 +342,7 @@ impl LocalWorld {
 /// A live feed's state.
 struct Feed {
     world: LocalWorld,
+    waiter: Waiter,
     run_id: RunId,
     /// The last slot the feed read.
     after: u64,
@@ -324,7 +362,7 @@ impl Feed {
             if self.ended {
                 return None;
             }
-            let mark = self.world.mark();
+            let version = self.world.mark(&mut self.waiter);
             let read =
                 self.world
                     .storage()
@@ -332,7 +370,9 @@ impl Feed {
             match read {
                 Ok(events) if events.is_empty() => {
                     let forever = tokio::time::Instant::now() + Duration::from_secs(86_400);
-                    self.world.wait_change(mark, forever).await;
+                    self.world
+                        .wait_change(&mut self.waiter, version, forever)
+                        .await;
                 }
                 Ok(events) => {
                     for event in events {
@@ -412,13 +452,12 @@ impl crate::worlds::Store for LocalWorld {
     }
 
     /// Runs the write's transaction on the World's database, and signals
-    /// the waiters once it commits.
+    /// the waiters of what it changed once it commits.
     fn serve<'a>(
         &'a self,
         tx: &'a mut (dyn crate::worlds::StoreTransaction + Send),
     ) -> BoxFuture<'a, ()> {
-        self.storage().serve(tx);
-        self.signal();
+        self.with_storage(|storage| storage.serve(tx));
         Box::pin(std::future::ready(()))
     }
 }
@@ -457,20 +496,7 @@ impl LocalWorld {
             WorldCall::RunsGetEncryptionKey(RunsGetEncryptionKeyInput { .. }) => {
                 Ok(WorldResult::EncryptionKey(None))
             }
-            call => {
-                let writes = matches!(
-                    call,
-                    WorldCall::EventsCreate(_)
-                        | WorldCall::EventsCreateBatch(_)
-                        | WorldCall::StreamsWriteMulti(_)
-                );
-                // A refused write may still commit its refusal's record.
-                let result = self.storage().call(self.now(), call);
-                if writes {
-                    self.signal();
-                }
-                result
-            }
+            call => self.with_storage(|storage| storage.call(self.now(), call)),
         };
         Box::pin(std::future::ready(result))
     }
@@ -484,16 +510,7 @@ impl LocalWorld {
                 Box::pin(self.wait_for_chunks(input))
             }
             call => {
-                let writes = matches!(
-                    call,
-                    ClientCall::RunsSetAttributes(_)
-                        | ClientCall::RunsDeleteDataMany(_)
-                        | ClientCall::StreamsClose(_)
-                );
-                let result = self.storage().client_call(self.now(), call);
-                if writes {
-                    self.signal();
-                }
+                let result = self.with_storage(|storage| storage.client_call(self.now(), call));
                 Box::pin(std::future::ready(result))
             }
         }
@@ -507,10 +524,9 @@ impl LocalWorld {
     ) -> Option<Box<dyn StreamWriteSession>> {
         let (world, stream) = (self.clone(), input.clone());
         let write = move |chunk_seq, chunks: Vec<Payload>| -> BoxFuture<'static, _> {
-            let written = world
-                .storage()
-                .write_dedupe(world.now(), &stream, chunk_seq, &chunks);
-            world.signal();
+            let written = world.with_storage(|storage| {
+                storage.write_dedupe(world.now(), &stream, chunk_seq, &chunks)
+            });
             Box::pin(std::future::ready(written))
         };
         Some(deduping_write_session(
@@ -563,3 +579,7 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[cfg(test)]
+#[path = "world_tests.rs"]
+mod tests;
