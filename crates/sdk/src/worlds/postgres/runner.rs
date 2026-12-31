@@ -157,17 +157,6 @@ async fn fail(
     Ok(queries.commit().await?)
 }
 
-/// Whether a query failed for a reason that passes, such as a lost
-/// connection: one that failed for another would fail again after the job's
-/// next delivery.
-fn passes(error: &DbError) -> bool {
-    error.code().is_none_or(|code| {
-        error.is_connection_failure()
-            || code.starts_with("08")
-            || matches!(code, "57P01" | "57P02" | "57P03" | "40001" | "40P01")
-    })
-}
-
 /// The worker's loop: hands free slots the next due jobs until stopped.
 async fn run(
     options: RunnerOptions,
@@ -406,6 +395,17 @@ async fn maintain(locks: JobLocks, policy: LockPolicy, tasks: Vec<String>) {
             }
         }
     }
+}
+
+/// Whether a query failed for a reason that passes, such as a lost
+/// connection: one that failed for another would fail again after the job's
+/// next delivery.
+fn passes(error: &DbError) -> bool {
+    error.code().is_none_or(|code| {
+        error.is_connection_failure()
+            || code.starts_with("08")
+            || matches!(code, "57P01" | "57P02" | "57P03" | "40001" | "40P01")
+    })
 }
 
 fn rand_u8() -> u8 {
