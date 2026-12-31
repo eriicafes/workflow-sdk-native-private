@@ -598,6 +598,9 @@ async fn execute(db: &Db, statement: &str) {
         .unwrap();
 }
 
+/// Crockford's base32, which ULIDs are written in.
+const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
 /// The chunk IDs of a world-postgres writer: ULIDs whose random part goes
 /// up by one within a millisecond.
 struct JsWriter {
@@ -624,7 +627,7 @@ impl JsWriter {
             .rev()
             .map(|digit| {
                 let value = u128::from(self.millis) << 80 | self.random;
-                b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(value >> (digit * 5) & 31) as usize] as char
+                ALPHABET[(value >> (digit * 5) & 31) as usize] as char
             })
             .collect();
         format!("chnk_{digits}")
@@ -635,9 +638,7 @@ impl JsWriter {
     fn after(&mut self, last: Option<&(String, bool)>) {
         let Some((id, _)) = last else { return };
         let value = id[5..].bytes().fold(0u128, |value, digit| {
-            let position = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-                .iter()
-                .position(|c| *c == digit);
+            let position = ALPHABET.iter().position(|c| *c == digit);
             value << 5 | position.unwrap() as u128
         });
         self.millis = (value >> 80) as u64;
