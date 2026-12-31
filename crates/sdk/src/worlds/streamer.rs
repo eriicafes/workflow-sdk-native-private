@@ -1,6 +1,9 @@
 //! A World's streams and their write sessions.
 
 use super::*;
+use futures_util::stream::BoxStream;
+use workflow_sdk_rs_core::protocol::client::StreamChunk;
+use workflow_sdk_rs_core::protocol::ids::RunId;
 
 /// A World's streams, the Workflow SDK's `Streamer` interface.
 pub trait Streamer: Send + Sync {
@@ -54,13 +57,30 @@ pub trait Streams: Send + Sync {
         let _ = input;
         Box::pin(std::future::ready(Ok(None)))
     }
+
+    /// Reads a stream from the chunk at `start_index`, negative to count back
+    /// from its end, over a transport of the World's own that stays open for
+    /// the read, as the Workflow SDK's `streams.get` does. `None`, the
+    /// default, means the World has none, and a reader reads pages with
+    /// [`get_chunks`](Streams::get_chunks).
+    #[doc(hidden)]
+    fn open_read(&self, run_id: &RunId, name: &str, start_index: i64) -> Option<OpenRead> {
+        let _ = (run_id, name, start_index);
+        None
+    }
 }
+
+/// The chunks of an [`open_read`](Streams::open_read) as they arrive. It ends
+/// once the stream is closed and read; after an error it can be polled again,
+/// and reads on after the last chunk. Dropping it stops the read.
+#[doc(hidden)]
+pub type OpenRead = BoxStream<'static, Result<Vec<StreamChunk>, WorldError>>;
 
 /// The stream a write session writes, and its writer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamsCreateWriteSessionInput {
     /// The run.
-    pub run_id: workflow_sdk_rs_core::protocol::ids::RunId,
+    pub run_id: RunId,
     /// The stream's name.
     pub name: String,
     /// The writer, for observability and to deduplicate a write sent again,
