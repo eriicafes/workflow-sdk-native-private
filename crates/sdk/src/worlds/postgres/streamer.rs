@@ -51,7 +51,7 @@ pub(super) async fn append(
     if chunks.is_empty() && !eof {
         return Ok(false);
     }
-    let mut session = Session::new(&db.pool).await?;
+    let mut session = Session::new(&db.queries);
     let result = append_in(db, &mut session, run_id, name, chunks, eof, writer).await;
     match result {
         Ok(Append::Commit(sql)) => {
@@ -81,7 +81,7 @@ enum Append {
 
 async fn append_in(
     db: &Db,
-    session: &mut Session,
+    session: &mut Session<'_>,
     run_id: &str,
     name: &str,
     mut chunks: &[Payload],
@@ -232,9 +232,8 @@ pub(super) async fn info(db: &Db, name: &str) -> Result<StreamInfoResponse, Fail
     sql.push("SELECT (SELECT count(*) FROM workflow.workflow_stream_chunks WHERE NOT eof AND stream_id = ")
         .text(name)
         .push(&format!(" AND ({end} IS NULL OR id < {end})) AS count, {end} IS NOT NULL AS done"));
-    let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
-        .fetch_one(&db.pool)
-        .await?;
+    let rows = db.queries.read(sql.as_str()).await?;
+    let row = rows.first().ok_or(sqlx::Error::RowNotFound)?;
     let count: i64 = row.try_get("count")?;
     Ok(StreamInfoResponse {
         tail_index: count - 1,
@@ -288,9 +287,7 @@ pub(super) async fn read(
         .push(" LIMIT ")
         .int(limit + 1)
         .push(") chunks ON true ORDER BY chunks.id");
-    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
-        .fetch_all(&db.pool)
-        .await?;
+    let rows = db.queries.read(sql.as_str()).await?;
     let done: bool = match rows.first() {
         Some(row) => row.try_get("done")?,
         None => false,
@@ -368,9 +365,7 @@ pub(super) async fn list(db: &Db, run_id: &str) -> Result<Vec<String>, Fail> {
     sql.push("SELECT DISTINCT stream_id FROM workflow.workflow_stream_chunks WHERE run_id = ")
         .text(run_id)
         .push(" ORDER BY stream_id");
-    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
-        .fetch_all(&db.pool)
-        .await?;
+    let rows = db.queries.read(sql.as_str()).await?;
     rows.iter()
         .map(|row| row.try_get::<String, _>(0).map_err(Fail::from))
         .collect()

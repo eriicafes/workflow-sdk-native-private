@@ -206,8 +206,9 @@ pub(super) async fn sweep(
 
 /// The IDs a query reads.
 async fn ids(db: &Db, sql: Sql) -> Result<Vec<String>, String> {
-    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
-        .fetch_all(&db.pool)
+    let rows = db
+        .queries
+        .read(sql.as_str())
         .await
         .map_err(|error| error.to_string())?;
     rows.iter()

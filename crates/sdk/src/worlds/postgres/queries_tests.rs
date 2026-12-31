@@ -1,10 +1,12 @@
-//! The World's queries without named prepared statements, and the retention
-//! sweep's ticks.
+//! The World's queries without named prepared statements and on lost
+//! connections, and the retention sweep's ticks.
 
-use sqlx::Row;
+use sqlx::{Connection, Row};
 use time::{Duration, OffsetDateTime};
 
+use super::{PING_AFTER_IDLE, is_lost};
 use crate::worlds::postgres::config::Settings;
+use crate::worlds::postgres::store::Session;
 use crate::worlds::postgres::testing::{database_url, schema};
 use crate::worlds::postgres::world::next_sweep;
 use crate::worlds::postgres::{Config, PostgresWorld};
@@ -65,6 +67,111 @@ async fn queries_without_prepared_statements_run_in_a_transaction() {
         assert_eq!(named.get::<i64, _>(0) > 0, prepared);
         drop_world(world).await;
     }
+}
+
+/// A connection the server closed since its last use fails no query that
+/// takes it, pinged or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_replace_a_connection_closed_while_idle() {
+    for prepared in [true, false] {
+        let Some(world) = world("closed", prepared).await else {
+            return;
+        };
+        let queries = world.queries();
+        let one = || sqlx::query("SELECT $1::int").bind(1);
+
+        close_pooled(&world).await;
+        assert_eq!(queries.read("SELECT 1").await.unwrap().len(), 1);
+        close_pooled(&world).await;
+        queries.fetch_one(one()).await.unwrap();
+        close_pooled(&world).await;
+        let mut tx = queries.begin().await.unwrap();
+        one().fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        for commit in [true, false] {
+            close_pooled(&world).await;
+            let session = Session::new(&queries);
+            let rows = session.finish("SELECT 1", commit).await.unwrap();
+            assert_eq!(rows.len(), 1);
+        }
+        drop_world(world).await;
+    }
+}
+
+/// Text that begins a transaction runs once more when the connection it took
+/// without a ping is lost. Text that commits never runs twice, nor does any
+/// on a connection that was pinged or is new.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_that_commits_runs_once_on_a_lost_connection() {
+    let Some(world) = world("lost", true).await else {
+        return;
+    };
+    let queries = world.queries();
+    queries.read("SELECT 1").await.unwrap();
+    let schema = &world.config().schema;
+    let sequence = |name: &str| format!("\"{schema}\".{name}");
+    // A sequence counts the runs of the text, whatever became of them.
+    let count = async |sql: String| -> i64 {
+        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+        row.fetch_one(world.pool()).await.unwrap().get(0)
+    };
+    for (name, commits, idle, runs) in [
+        ("begins", false, std::time::Duration::ZERO, 2),
+        ("commits", true, std::time::Duration::ZERO, 1),
+        ("idles", false, PING_AFTER_IDLE * 5 / 4, 1),
+    ] {
+        let sequence = sequence(name);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SEQUENCE {sequence}")))
+            .execute(world.pool())
+            .await
+            .unwrap();
+        tokio::time::sleep(idle).await;
+        let lost = queries
+            .begin_with(
+                &format!(
+                    "SELECT nextval('{sequence}'); SELECT pg_terminate_backend(pg_backend_pid())"
+                ),
+                commits,
+            )
+            .await;
+        assert!(is_lost(&lost.err().unwrap()), "{name}");
+        let last = format!("SELECT last_value FROM {sequence}");
+        assert_eq!(count(last).await, runs, "{name}");
+    }
+    // Without an answer in time it runs once more, on a connection that was
+    // pinged and so has no limit.
+    let sequence = sequence("waits");
+    count(format!(
+        "CREATE SEQUENCE {sequence}; SELECT last_value FROM {sequence}"
+    ))
+    .await;
+    let text = format!("SELECT nextval('{sequence}'); SELECT pg_sleep(0.5)");
+    let within = std::time::Duration::from_millis(100);
+    let (connection, rows) = queries.start_over(&text, within, false).await.unwrap();
+    assert_eq!(rows.unwrap().len(), 2);
+    drop(connection);
+    let last = format!("SELECT last_value FROM {sequence}");
+    assert_eq!(count(last).await, 2);
+    drop_world(world).await;
+}
+
+/// Closes the World's pooled connection from the server's side while it is
+/// idle.
+async fn close_pooled(world: &PostgresWorld) {
+    let pid: i32 = sqlx::raw_sql("SELECT pg_backend_pid()")
+        .fetch_one(world.pool())
+        .await
+        .unwrap()
+        .get(0);
+    let mut other = sqlx::PgConnection::connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_terminate_backend({pid}, 5000)"
+    )))
+    .execute(&mut other)
+    .await
+    .unwrap();
 }
 
 /// A tick adds one job, whichever process adds it first.

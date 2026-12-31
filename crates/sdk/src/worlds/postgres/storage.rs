@@ -36,11 +36,9 @@ const DEFAULT_PAGE_LIMIT: u32 = 20;
 const DELETE_RUNS_DATA_MAX_RUN_IDS: usize = 100;
 
 impl Db {
-    /// Reads rows of one `jsonb` column.
+    /// Reads rows of one `jsonb` column with SQL text that writes nothing.
     pub(super) async fn objects(&self, sql: Sql) -> Result<Vec<Json>, Fail> {
-        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = self.queries.read(sql.as_str()).await?;
         rows.iter()
             .map(|row| {
                 row.try_get::<sqlx::types::Json<Json>, _>(0)
@@ -513,9 +511,7 @@ impl Db {
         allow_reserved: bool,
     ) -> Result<BTreeMap<String, String>, WorldError> {
         errors::check_id("runId", run_id)?;
-        let mut session = Session::new(&self.pool)
-            .await
-            .map_err(|e| Fail::from(e).into_world())?;
+        let mut session = Session::new(&self.queries);
         let result = async {
             let mut sql = self.sql();
             sql.push("SELECT count(pg_advisory_xact_lock(hashtextextended(")
