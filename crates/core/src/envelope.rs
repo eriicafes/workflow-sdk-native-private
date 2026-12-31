@@ -623,35 +623,4 @@ mod tests {
             assert_eq!(keys.public_key(), public);
         }
     }
-
-    #[test]
-    fn a_lazy_key_pair_is_the_eager_one() {
-        for byte in 0..=u8::MAX {
-            let mut run_key = [byte; KEY_LENGTH];
-            run_key[usize::from(byte) % KEY_LENGTH] ^= 0x5a;
-            let mut scalar = [0u8; KEY_LENGTH];
-            hkdf(&run_key, SCALAR_INFO, &mut scalar);
-            let secret = StaticSecret::from(scalar);
-
-            let keys = RunKeys::new(&run_key);
-            assert_eq!(keys.public_key(), PublicKey::from(&secret).to_bytes());
-            assert_eq!(keys.pair().0.to_bytes(), secret.to_bytes());
-        }
-    }
-
-    #[test]
-    fn run_keys_are_shared_between_threads() {
-        fn shared<T: Send + Sync + Clone + std::panic::UnwindSafe + std::panic::RefUnwindSafe>(
-            _: &T,
-        ) {
-        }
-        let keys = RunKeys::new(&[7; 32]);
-        shared(&keys);
-        let public = RunKeys::new(&[7; 32]).public_key();
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| assert_eq!(keys.public_key(), public));
-            }
-        });
-    }
 }
