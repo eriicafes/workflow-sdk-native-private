@@ -102,9 +102,12 @@ impl Fail {
     }
 }
 
-/// A transaction on one connection, begun by its first statement.
+/// A transaction on one connection, begun by its first statement. One that
+/// is dropped before it ends, as when its call is cancelled, closes its
+/// connection.
 pub(super) struct Session {
     conn: PoolConnection<Postgres>,
+    /// Whether the transaction may be open on the server.
     open: bool,
 }
 
@@ -147,9 +150,9 @@ impl Session {
     ) -> Result<Vec<PgRow>, sqlx::Error> {
         let end = if commit { "COMMIT" } else { "ROLLBACK" };
         let result = self.run(&format!("{sql};\n{end}")).await;
-        self.open = result.is_err();
-        if result.is_err() {
-            self.abort().await;
+        match result {
+            Ok(_) => self.open = false,
+            Err(_) => self.abort().await,
         }
         result
     }
@@ -157,13 +160,19 @@ impl Session {
     /// Ends the transaction without committing it. A connection that can't
     /// roll back is closed.
     pub(super) async fn abort(mut self) {
-        if self.open
-            && sqlx::raw_sql("ROLLBACK")
-                .execute(&mut *self.conn)
-                .await
-                .is_err()
-        {
-            let _ = self.conn.close().await;
+        if self.open {
+            let rollback = sqlx::raw_sql("ROLLBACK").execute(&mut *self.conn);
+            self.open = rollback.await.is_err();
+        }
+    }
+}
+
+impl Drop for Session {
+    /// SQLx doesn't know of a transaction begun with SQL text, and would
+    /// return the connection to its pool with the transaction open.
+    fn drop(&mut self) {
+        if self.open {
+            self.conn.close_on_drop();
         }
     }
 }
@@ -1216,3 +1225,7 @@ fn insert_event(sql: &mut Sql, event: &Event, data: Option<&[u8]>, digest: Optio
         .opt_int(event.consumed_through.map(|through| through.min(i32::MAX as u64)))
         .push(");\n");
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;
