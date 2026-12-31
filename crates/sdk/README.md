@@ -1024,6 +1024,7 @@ worker, woken by Graphile's `NOTIFY`. As world-postgres does, it:
 - renews the locks of the jobs it runs and releases stale ones, as
   `jobLockStaleSeconds` sets, and completes a job only while it still
   holds its lock;
+- unlocks at once a job a lost connection left locked;
 - skips a job whose idempotency key this process already delivered;
 - without an executor, posts each job to the flow route with
   world-postgres's `x-vqs-*` headers.

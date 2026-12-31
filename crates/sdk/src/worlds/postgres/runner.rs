@@ -10,17 +10,22 @@
 //! Each slot is a Graphile worker of its own, with an ID of its own, so a
 //! job's lock names the slot that runs it.
 //!
+//! A slot whose connection is lost while it claims, completes or fails a job
+//! may leave that job locked without running it. The World unlocks what such
+//! slots hold before any slot claims again, as world-postgres does.
+//!
 //! With a lock policy, a running job's lock is renewed, its completion is
 //! fenced on the lock, and a sweep releases stale locks of the World's
 //! tasks (see [`LockPolicy`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::FutureExt;
 use graphile_worker::{DbError, Job};
+use graphile_worker_queries::errors::GraphileWorkerError;
 use graphile_worker_queries::task_identifiers::{TaskDetails, get_tasks_details};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
@@ -123,14 +128,12 @@ async fn claim(
     details: &TaskDetails,
     schema: &str,
     worker_id: &str,
-) -> Result<Option<Job>, String> {
-    let error = |error: DbError| error.to_string();
-    let queries = queries.graphile().await.map_err(error)?;
+) -> Result<Option<Job>, GraphileWorkerError> {
+    let queries = queries.graphile().await?;
     let job =
         graphile_worker_queries::get_job::get_job(&queries, details, schema, worker_id, &[], None)
-            .await
-            .map_err(|error| error.to_string())?;
-    queries.commit().await.map_err(error)?;
+            .await?;
+    queries.commit().await?;
     Ok(job)
 }
 
@@ -140,9 +143,8 @@ async fn fail(
     claimed: &Claimed,
     schema: &str,
     message: &str,
-) -> Result<(), String> {
-    let error = |error: DbError| error.to_string();
-    let queries = queries.graphile().await.map_err(error)?;
+) -> Result<(), GraphileWorkerError> {
+    let queries = queries.graphile().await?;
     graphile_worker_queries::fail_job::single::fail_job(
         &queries,
         &claimed.job,
@@ -151,9 +153,8 @@ async fn fail(
         message,
         None,
     )
-    .await
-    .map_err(|error| error.to_string())?;
-    queries.commit().await.map_err(error)
+    .await?;
+    Ok(queries.commit().await?)
 }
 
 /// The worker's loop: hands free slots the next due jobs until stopped.
@@ -170,6 +171,7 @@ async fn run(
         let _ = free.try_send(id.clone());
     }
     let running: Arc<Mutex<HashMap<i64, Claimed>>> = Arc::default();
+    let unsettled: Unsettled = Arc::default();
     let mut tasks = JoinSet::new();
     let mut background = JoinSet::new();
     background.spawn(maintain(
@@ -191,6 +193,19 @@ async fn run(
                 break 'slots;
             }
             while tasks.try_join_next().is_some() {}
+            // The slots left here run nothing, and only this loop claims for
+            // them, so what they still hold is a job no one runs.
+            let left: Vec<String> = lock(&unsettled).iter().cloned().collect();
+            if !left.is_empty() {
+                if let Err(error) = options.locks.unlock(&left).await {
+                    tracing::warn!(%error, "[world-postgres] failed to unlock the jobs of a lost connection");
+                    if !idle(&mut stopped, &mut notes, options.poll_interval).await {
+                        break 'slots;
+                    }
+                    continue;
+                }
+                lock(&unsettled).retain(|id| !left.contains(id));
+            }
             match claim(&options.queries, &details, &schema, &worker_id).await {
                 Ok(Some(job)) => {
                     let claimed = Claimed {
@@ -206,6 +221,7 @@ async fn run(
                         options.lock_policy,
                         options.locks.clone(),
                         running.clone(),
+                        unsettled.clone(),
                         free.clone(),
                     ));
                     continue 'slots;
@@ -217,6 +233,11 @@ async fn run(
                 }
                 Err(error) => {
                     tracing::warn!(%error, "[world-postgres] failed to take a job");
+                    // The claim may have committed, unless it was never sent.
+                    if !matches!(&error, GraphileWorkerError::SqlError(error) if error.is_connection_failure())
+                    {
+                        lock(&unsettled).insert(worker_id.clone());
+                    }
                     if !idle(&mut stopped, &mut notes, options.poll_interval).await {
                         break 'slots;
                     }
@@ -284,6 +305,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The slots that may still hold the lock of a job they no longer run.
+type Unsettled = Arc<Mutex<BTreeSet<String>>>;
+
 /// Runs one job, renewing its lock while it runs, then completes or fails
 /// it and frees its slot.
 #[allow(clippy::too_many_arguments)]
@@ -295,6 +319,7 @@ async fn deliver(
     policy: LockPolicy,
     locks: JobLocks,
     running: Arc<Mutex<HashMap<i64, Claimed>>>,
+    unsettled: Unsettled,
     free: mpsc::Sender<String>,
 ) {
     let job_id = *claimed.job.id();
@@ -331,11 +356,17 @@ async fn deliver(
             ),
             Err(error) => {
                 tracing::warn!(job_id, %error, "[world-postgres] failed to complete a job");
+                if passes(&error.into()) {
+                    lock(&unsettled).insert(worker_id.clone());
+                }
             }
         },
         Err(message) => {
             if let Err(error) = fail(&queries, &claimed, &schema, &message).await {
                 tracing::warn!(job_id, %error, "[world-postgres] failed to fail a job");
+                if matches!(&error, GraphileWorkerError::SqlError(error) if passes(error)) {
+                    lock(&unsettled).insert(worker_id.clone());
+                }
             }
         }
     }
@@ -366,8 +397,23 @@ async fn maintain(locks: JobLocks, policy: LockPolicy, tasks: Vec<String>) {
     }
 }
 
+/// Whether a query failed for a reason that passes, such as a lost
+/// connection: one that failed for another would fail again after the job's
+/// next delivery.
+fn passes(error: &DbError) -> bool {
+    error.code().is_none_or(|code| {
+        error.is_connection_failure()
+            || code.starts_with("08")
+            || matches!(code, "57P01" | "57P02" | "57P03" | "40001" | "40P01")
+    })
+}
+
 fn rand_u8() -> u8 {
     let mut byte = [0u8; 1];
     let _ = getrandom::fill(&mut byte);
     byte[0]
 }
+
+#[cfg(test)]
+#[path = "runner_tests.rs"]
+mod tests;
