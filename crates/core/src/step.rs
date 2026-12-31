@@ -484,7 +484,7 @@ impl StepDelivery {
                     };
                     return Action::Effects(vec![self.recovery_page(Some(cursor))]);
                 }
-                self.run_attempt(attempt, started_at, input, run, *context)
+                self.run_attempt(attempt, started_at, input, run, Some(*context))
             }
             State::Running { .. } | State::Discard { .. } => {
                 unreachable!("a running step waits for the SDK")
@@ -1121,6 +1121,10 @@ impl StepDelivery {
                     let error = self.wrap(unserializable_arguments().to_devalue().as_bytes());
                     return self.write_failure(attempt, error, false);
                 }
+                // A host that keeps the run's state rebuilds it itself.
+                if self.start.host_keeps_state() {
+                    return self.run_attempt(attempt, started_at, input, run, None);
+                }
                 // As the Workflow SDK's step handler does, the run's state is
                 // rebuilt from its log only when the input refers to versions
                 // a fresh context lacks.
@@ -1144,7 +1148,7 @@ impl StepDelivery {
                         resolve_data: ResolveData::All,
                     })]);
                 }
-                self.run_attempt(attempt, started_at, input, run, context)
+                self.run_attempt(attempt, started_at, input, run, Some(context))
             }
             AfterKey::Unregistered { attempt } => {
                 let error = self.wrap(not_registered(&self.step_name).to_devalue().as_bytes());
@@ -1177,17 +1181,20 @@ impl StepDelivery {
         self.on_steps(started_at, vec![completion])
     }
 
-    /// Has the SDK run the attempt, with its input read with `context`.
+    /// Has the SDK run the attempt, with its input read with `context`, or as
+    /// the log holds it for a host that keeps the run's state.
     fn run_attempt(
         &mut self,
         attempt: u32,
         started_at: Timestamp,
         input: EncodedValue,
         run: RunInfo,
-        mut context: StateContext,
+        context: Option<StateContext>,
     ) -> Action {
         let mut input = input;
-        if let Some(text) = input.devalue() {
+        if let Some(mut context) = context
+            && let Some(text) = input.devalue()
+        {
             match context.read_step_input(text) {
                 Ok((plain, step_state)) => {
                     if let Some(plain) = plain {
@@ -1202,7 +1209,7 @@ impl StepDelivery {
         }
         let invocation = StepInvocation {
             awaits_run_start: false,
-            state_records: false,
+            state_records: self.start.host_keeps_state(),
             run,
             step_id: self.step_id.clone(),
             step_name: self.step_name.clone(),
@@ -1273,7 +1280,11 @@ impl StepDelivery {
     /// Writes the step's output with the context its input was read with.
     /// An output whose input was read without a context writes no records,
     /// and loses the SDK's frozen marks all the same.
+    /// A host that keeps the run's state wrote the output's records itself.
     fn write_output(&mut self, output: EncodedValue) -> EncodedValue {
+        if self.start.host_keeps_state() {
+            return output;
+        }
         let Some(text) = output.devalue() else {
             return output;
         };

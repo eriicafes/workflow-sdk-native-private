@@ -87,6 +87,13 @@ impl OrchestratorDelivery {
         self.engine().is_ok_and(|engine| engine != WorkflowVm::Node)
     }
 
+    /// Whether the host keeps the run's state, so the core leaves state
+    /// records as they are: the guest of a sandboxed engine does, and so
+    /// does a host that asks for it ([`Start::host_keeps_state`]).
+    pub(super) fn host_keeps_state(&self) -> bool {
+        self.start.host_keeps_state() || self.sandboxed()
+    }
+
     /// Fails the run with a `WorkflowRuntimeError` its setup threw, as the
     /// SDK's `recordFatalRunError` records it: out of band, as a write for
     /// the run's spec version, or the SDK's current one on the turbo path,

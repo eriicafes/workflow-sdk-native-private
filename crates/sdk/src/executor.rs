@@ -137,7 +137,7 @@ fn replay(
     let Request { jobs, entry, reply } = request;
     let mut jobs = jobs.into_iter().peekable();
     if let Some(Job::StartWorkflow { .. }) = jobs.peek() {
-        let Some(Job::StartWorkflow { at, input, run }) = jobs.next() else {
+        let Some(Job::StartWorkflow { at, input, run, .. }) = jobs.next() else {
             unreachable!("the first job starts the workflow");
         };
         *live = None;
@@ -699,6 +699,7 @@ impl Replay {
                 at,
                 hook_id,
                 payload,
+                ..
             } => {
                 self.now.set(at);
                 self.hook(&hook_id, |hook| hook.payloads.push_back(payload));

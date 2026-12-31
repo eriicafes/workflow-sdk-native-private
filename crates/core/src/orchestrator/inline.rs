@@ -813,13 +813,13 @@ impl OrchestratorDelivery {
     /// Workflow SDK reads an inline step's input with the replay's: the SDK
     /// gets it without records, and the step's output is written against
     /// what the context then knew. Returns the error the attempt fails with
-    /// when the context lacks what the input refers to. A sandboxed
-    /// engine's guest keeps the state, so its host reads the input.
+    /// when the context lacks what the input refers to. A host that keeps
+    /// the state reads the input itself.
     pub(super) fn read_inline_input(&mut self, run: &mut InlineRun) -> Result<(), StepOutcome> {
         if let Some(error) = run.unopened.take() {
             return Err(thrown(error));
         }
-        if self.sandboxed() {
+        if self.host_keeps_state() {
             return Ok(());
         }
         let Some(text) = run.input.devalue() else {
@@ -844,7 +844,7 @@ impl OrchestratorDelivery {
         run: &InlineRun,
         output: EncodedValue,
     ) -> EncodedValue {
-        if self.sandboxed() {
+        if self.host_keeps_state() {
             return output;
         }
         let Some(text) = output.devalue() else {
@@ -948,7 +948,7 @@ impl OrchestratorDelivery {
             latency: Some(Box::new(step_telemetry(run)))
                 .filter(|telemetry| **telemetry != StepTelemetry::default()),
             awaits_run_start: self.channel.starts_run(),
-            state_records: self.sandboxed(),
+            state_records: self.host_keeps_state(),
         }
     }
 

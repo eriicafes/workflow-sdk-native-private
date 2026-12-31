@@ -834,8 +834,12 @@ impl OrchestratorDelivery {
     }
 
     /// Reads an opened step output with the state context, which registers
-    /// the versions it holds: the value without its records.
+    /// the versions it holds: the value without its records. A host that
+    /// keeps the state gets the output as it is.
     fn read_output(&self, value: EncodedValue) -> Result<EncodedValue, String> {
+        if self.host_keeps_state() {
+            return Ok(value);
+        }
         let Some(text) = value.devalue() else {
             return Ok(value);
         };
@@ -849,6 +853,9 @@ impl OrchestratorDelivery {
     /// Registers an opened hook payload or run input as a source of strings
     /// later state may refer to.
     fn add_source(&self, id: &str, value: &EncodedValue) {
+        if self.host_keeps_state() {
+            return;
+        }
         if let Some(text) = value.devalue() {
             // A payload the core cannot read holds no string state refers to.
             let _ = self.state().borrow_mut().add_source(id, text);
@@ -1797,6 +1804,7 @@ impl OrchestratorDelivery {
             } => return self.set_attributes(changes, allow_reserved_attributes),
             command => command,
         };
+        let host_keeps_state = self.host_keeps_state();
         let pass = self
             .pass
             .as_mut()
@@ -1821,7 +1829,10 @@ impl OrchestratorDelivery {
                 let id = StepId(format!("step_{ulid}"));
                 pass.reached.insert(ulid.clone());
                 let Some(index) = self.log.events.declaration(&ulid) else {
-                    let input = match input.devalue().filter(|_| input_error.is_none()) {
+                    // The host writes the input's records when it keeps the
+                    // run's state, and no one reads an input that failed.
+                    let as_written = host_keeps_state || input_error.is_some();
+                    let input = match input.devalue().filter(|_| !as_written) {
                         Some(text) => {
                             let entropy = &mut self.entropy;
                             let written = pass.state.get_mut().write(
@@ -2360,7 +2371,7 @@ impl OrchestratorDelivery {
         let mut start = Vec::new();
         for mut run in queued {
             let readable = !run.preclaimed
-                || self.sandboxed()
+                || self.host_keeps_state()
                 || run
                     .input
                     .devalue()

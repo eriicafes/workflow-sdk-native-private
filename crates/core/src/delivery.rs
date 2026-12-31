@@ -223,6 +223,15 @@ pub(crate) struct Start {
     pub(crate) delivery: DeliveryStart,
 }
 
+impl Start {
+    /// Whether the host keeps the run's state on every engine
+    /// ([`DeliveryStart::state_records`]): only one that waits for child runs
+    /// itself, as the core reads the outputs of the steps it waits with.
+    pub(crate) fn host_keeps_state(&self) -> bool {
+        self.state_records && self.awaits_runs
+    }
+}
+
 impl std::ops::Deref for Start {
     type Target = DeliveryStart;
 

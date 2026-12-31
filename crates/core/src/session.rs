@@ -784,6 +784,7 @@ mod tests {
             workflow_vm: None,
             quickjs: None,
             frozen_identity: false,
+            state_records: false,
             awaits_runs: false,
             runtime_deadline: None,
             limits: Default::default(),

@@ -107,6 +107,101 @@ fn delivery_vectors_replaying_recorded_steps() {
     assert!(recorded > 0 && unrecorded > 0);
 }
 
+/// A host that keeps the run's state is handed the records as the log holds
+/// them, though they refer to versions the core never saw, and what it writes
+/// is written as it is.
+#[test]
+fn a_host_that_keeps_the_state_gets_its_records() {
+    // What the vectors' steps take and return, as records.
+    let input = br#"devl[[1],["StateRefV1",2],{"kind":3,"logId":4,"version":5},"ref","l","v1"]"#;
+    let output = br#"devl[["StateRefV1",1],{"kind":2,"logId":3,"version":4},"ref","l","v2"]"#;
+    for (name, steps, hooks) in [
+        ("step-completes", 1, 0),
+        ("step-optimistic-start", 1, 0),
+        ("orchestrator-completes", 0, 0),
+        ("orchestrator-inline-step", 1, 0),
+        ("orchestrator-hook-received", 0, 2),
+    ] {
+        let mut text = vector_text(name);
+        for (plain, records) in [
+            (&b"devl[[1],100]"[..], &input[..]),
+            (b"devl[[7]]", input),
+            (b"devl[42]", output),
+            (b"devl[9]", output),
+        ] {
+            text = text.replace(&STANDARD.encode(plain), &STANDARD.encode(records));
+        }
+        assert!(
+            hooks > 0 || text.contains(&STANDARD.encode(output)),
+            "{name}"
+        );
+        let mut vector: serde_json::Value = serde_json::from_str(&text).unwrap();
+        vector["start"]["stateRecords"] = true.into();
+        vector["start"]["awaitsRuns"] = true.into();
+        let told = tell_of_state(&mut vector["script"]);
+        assert_eq!((told.steps, told.hooks), (steps, hooks), "{name}");
+        play(&serde_json::from_value(vector).unwrap());
+    }
+}
+
+/// The core reads the state of a host that leaves waiting for child runs to it.
+#[test]
+fn a_host_that_awaits_no_runs_keeps_no_state() {
+    for name in ["step-completes", "orchestrator-hook-received"] {
+        let mut vector: Vector = serde_json::from_str(&vector_text(name)).unwrap();
+        vector.start.state_records = true;
+        play(&vector);
+    }
+}
+
+fn vector_text(name: &str) -> String {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/vectors/delivery");
+    fs::read_to_string(format!("{dir}/{name}.json")).unwrap()
+}
+
+/// How many steps and hook payloads a script hands over.
+#[derive(Default)]
+struct Told {
+    steps: usize,
+    hooks: usize,
+}
+
+/// Has each turn of a script say that the host keeps the run's state.
+fn tell_of_state(script: &mut serde_json::Value) -> Told {
+    let mut told = Told::default();
+    let mut received = Vec::new();
+    for entry in script.as_array_mut().unwrap() {
+        if let Some(events) = entry.pointer("/feed/answers/0/result/ok/events/data") {
+            // A resume recorded twice is handed over once.
+            let mut resumes = Vec::new();
+            for event in events.as_array().unwrap() {
+                if event["eventType"] == "hook_received" && !resumes.contains(&event["resumeId"]) {
+                    resumes.push(event["resumeId"].clone());
+                    received.push(event["eventId"].clone());
+                }
+            }
+        }
+        let Some(actions) = entry.pointer_mut("/turn/actions") else {
+            continue;
+        };
+        for action in actions.as_array_mut().unwrap() {
+            if action["type"] == "startStep" {
+                action["stateRecords"] = true.into();
+                told.steps += 1;
+            }
+            for job in action["jobs"].as_array_mut().into_iter().flatten() {
+                if job["type"] == "startWorkflow" {
+                    job["stateRecords"] = true.into();
+                } else if job["type"] == "hookReceived" {
+                    job["eventId"] = received[told.hooks].clone();
+                    told.hooks += 1;
+                }
+            }
+        }
+    }
+    told
+}
+
 /// The benchmarks' deliveries play as the vectors do.
 #[test]
 fn bench_vectors() {

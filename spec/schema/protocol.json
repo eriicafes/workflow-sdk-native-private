@@ -4723,6 +4723,10 @@
           "type": "boolean",
           "description": "Reports that the host keeps the identity of the frozen values it is\nhanded. The core then hands it each object of a value it rebuilds\nfrom the run's state records wrapped as `[\"Frozen\", index, token]`\n([`FROZEN_TAG`]), and the host wraps the object with the same token\nwhen it passes it on, so the core knows it for the same object."
         },
+        "stateRecords": {
+          "type": "boolean",
+          "description": "Reports that the host can keep the run's state itself, with the\nWorkflow SDK's own `StateContext`: the core then leaves the state\nrecords of step inputs, step outputs and hook payloads to it, in both\ndirections, and says so with [`Job::StartWorkflow`]'s and\n[`StepInvocation`]'s `state_records`. It takes\n[`awaits_runs`](DeliveryStart::awaits_runs) too: a core that waits for\nchild runs reads the outputs of its own steps, so without it this is\nignored."
+        },
         "awaitsRuns": {
           "type": "boolean",
           "description": "Reports that the host's workflow code waits for the runs it started\nitself, with the Workflow SDK's own `child-run-completion.ts`, and\nnever sends [`Command::AwaitChildRun`]. The core then hands it the\nevents of the completion hook, and of the steps and waits it reads\nthe runs with, like any other."
@@ -6905,6 +6909,10 @@
             "run": {
               "$ref": "#/$defs/RunInfo",
               "description": "The run."
+            },
+            "stateRecords": {
+              "type": "boolean",
+              "description": "Reports that the host keeps the run's state for this workflow\n([`DeliveryStart::state_records`]): the values it is handed are\nas the run's log holds them, state records included, and it\nwrites the inputs of [`Command::Step`] as the log is to hold\nthem, without [`FROZEN_TAG`]. Unset, the core reads and writes\nthe records."
             }
           },
           "required": [
@@ -7035,6 +7043,17 @@
             "payload": {
               "$ref": "#/$defs/EncodedValue",
               "description": "The payload; a webhook's is its request."
+            },
+            "eventId": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EventId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The `hook_received` event, by which later state may refer to the\npayload's strings, for a host that keeps the run's state."
             }
           },
           "required": [
@@ -13112,7 +13131,7 @@
         },
         "stateRecords": {
           "type": "boolean",
-          "description": "The input is as the run's log holds it, state records included, for\na run on a sandboxed engine, whose guest keeps the state the records\nrefer to: the host reads them, and writes the output's own."
+          "description": "The input is as the run's log holds it, state records included, as\nthe host keeps the run's state: a sandboxed engine's guest does, and\nso does a host that sets [`DeliveryStart::state_records`]. The host\nreads the records, and writes the output's own."
         }
       },
       "required": [

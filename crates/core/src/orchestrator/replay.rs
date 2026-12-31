@@ -196,6 +196,7 @@ impl OrchestratorDelivery {
             at: started,
             input: input.clone(),
             run: self.run_info(),
+            state_records: self.host_keeps_state(),
         };
         let serial = self.holds_completion_hook();
         self.pass = Some(Pass {
@@ -715,6 +716,7 @@ impl OrchestratorDelivery {
                     at: event.created_at,
                     hook_id: HookId(event.correlation_id.clone()),
                     payload,
+                    event_id: self.host_keeps_state().then(|| event.event_id.clone()),
                 }
             }
             EventKind::HookCreated(_) => Job::HookCreated {

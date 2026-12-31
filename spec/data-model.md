@@ -184,9 +184,11 @@ own: steps never build on each other's uncommitted output. A version the
 log lacks fails the step for good with a `FatalError` (`Cannot read the
 frozen state in this step's input: ...`) whose cause is the SDK's
 `WorkflowStateMissingError`; any other record that can't be read is the
-attempt's error, which the step retries. Records are never handed to an
-SDK: the core replaces them with the values they stand for, and removes a
-step input's marker.
+attempt's error, which the step retries. Records are handed only to a host
+that keeps the run's state itself (`DeliveryStart.stateRecords`, see
+[worker-protocol.md](worker-protocol.md), State references): for any other,
+the core replaces them with the values they stand for, and removes a step
+input's marker.
 
 A workflow that reads records marks each step input
 `{ args, closureVars?, thisVal? }` it writes with `stateRefs: 1`, after its

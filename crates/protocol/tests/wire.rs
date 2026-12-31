@@ -409,6 +409,7 @@ fn worker_messages_round_trip() {
             ..Default::default()
         }),
         frozen_identity: true,
+        state_records: true,
         awaits_runs: true,
         runtime_deadline: Some(Timestamp(1_735_689_900_000)),
         limits: Default::default(),
@@ -452,6 +453,7 @@ fn worker_messages_round_trip() {
                 at: Timestamp(10),
                 input: EncodedValue::from(b"devl[]".to_vec()),
                 run: run.clone(),
+                state_records: true,
             },
             Job::StepCompleted {
                 at: Timestamp(15),
@@ -471,6 +473,7 @@ fn worker_messages_round_trip() {
                 at: Timestamp(16),
                 hook_id: HookId::from("hook_01J"),
                 payload: EncodedValue::from(b"devl[2]".to_vec()),
+                event_id: Some(EventId::from("evnt_01J")),
             },
         ],
     });
