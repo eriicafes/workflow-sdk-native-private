@@ -231,9 +231,9 @@ pub(crate) async fn client_call(
 /// `write_session` (a plain function, `Streams::create_write_session`),
 /// `get_many` (`Runs::get_many`), `wait_for_terminal_status`
 /// (`Runs::wait_for_terminal_status`), `cancel_many` (`Runs::cancel_many`),
-/// `subscribe` (`Events::subscribe`) and `following_chunks`
-/// (`Streams::get_following_chunks`), such as
-/// `serve_namespaces!(MyWorld, wait_for_terminal_status = wait_run)`.
+/// `subscribe` (`Events::subscribe`) and `following_chunks` (which takes
+/// the input by value and always answers, `Streams::get_following_chunks`),
+/// such as `serve_namespaces!(MyWorld, wait_for_terminal_status = wait_run)`.
 ///
 /// Naming `get_many`, `cancel_many` or `subscribe` sets the matching flag
 /// of the World's features, `get_many`, `cancel_many` or `events_feed`,

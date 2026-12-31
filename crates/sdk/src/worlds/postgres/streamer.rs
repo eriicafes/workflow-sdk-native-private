@@ -29,7 +29,7 @@ use workflow_sdk_rs_protocol::client::{
 };
 use workflow_sdk_rs_protocol::payload::Payload;
 
-use super::codec::Sql;
+use super::codec::{Sql, literal};
 use super::notify::{Note, Notifications};
 use super::retention::STREAM_TOPIC;
 use super::store::{Db, Fail, Session};
@@ -346,9 +346,7 @@ pub(super) async fn read(
         // The stream's end, if it has one, is past the place.
         Some(place) => {
             let start = "''::text AS place, false AS ended, ";
-            push_page(&mut sql, start, &input.name, size, |sql| {
-                sql.text(&place.id);
-            });
+            push_page(&mut sql, start, &input.name, size, &literal(&place.id));
         }
         None => {
             sql.push(
@@ -356,9 +354,8 @@ pub(super) async fn read(
             );
             push_place(&mut sql, &input.name, after, base);
             sql.push(") place LEFT JOIN LATERAL (");
-            push_page(&mut sql, "", &input.name, size, |sql| {
-                sql.push("place.id AND NOT place.ended");
-            });
+            let after = "place.id AND NOT place.ended";
+            push_page(&mut sql, "", &input.name, size, after);
             sql.push(") page ON true ORDER BY page.id");
         }
     }
@@ -441,16 +438,11 @@ pub(super) async fn read(
     })
 }
 
-/// Appends the read of a page's rows in order, after the ID that `after`
-/// writes: those the page holds and the one it stops at, which tells that
-/// there are more. `columns` come before the rows' own.
-fn push_page(
-    sql: &mut Sql,
-    columns: &str,
-    name: &str,
-    size: PageSize,
-    after: impl FnOnce(&mut Sql),
-) {
+/// Appends the read of a page's rows in order: those the page holds and the
+/// one it stops at, which tells that there are more. `after` is the SQL of the
+/// ID they go on after, and of what else holds for them. `columns` come before
+/// the rows' own.
+fn push_page(sql: &mut Sql, columns: &str, name: &str, size: PageSize, after: &str) {
     let bounded = size.of_any_size < size.limit;
     sql.push("SELECT ").push(columns);
     if bounded {
@@ -460,8 +452,7 @@ fn push_page(
     } else {
         sql.push("id, data, eof FROM workflow.workflow_stream_chunks WHERE stream_id = ");
     }
-    sql.text(name).push(" AND id > ");
-    after(sql);
+    sql.text(name).push(" AND id > ").push_raw(after);
     if bounded {
         sql.push(" WINDOW chunks AS (ORDER BY id ROWS UNBOUNDED PRECEDING)");
     }
