@@ -9,23 +9,35 @@
 //! retains its token, and deletes its hooks whose token retention has
 //! ended. Graphile Worker runs the sweep as a cron job.
 
+use std::time::{Duration, Instant};
+
 use ciborium::value::Value;
 use sqlx::Row;
+use sqlx::postgres::PgRow;
+use workflow_sdk_rs_core::rules::refused_from;
 use workflow_sdk_rs_protocol::ids::RunId;
+use workflow_sdk_rs_protocol::queue::{
+    QueueInput, QueueOptions, QueuePayload, WorkflowInvokePayload, workflow_queue_name,
+};
 use workflow_sdk_rs_protocol::rules::{RulesCall, RunsDeleteDataParams, RunsExpireParams};
 use workflow_sdk_rs_protocol::time::Timestamp;
 use workflow_sdk_rs_protocol::world::LockHandoff;
 
 use super::codec::{self, Sql};
+use super::config::UNPINNED_DEPLOYMENT_ID;
+use super::queue::Jobs;
 use super::store::Db;
 use crate::wire::cbor_x;
 
-/// The runs one pass of the sweep handles at a time.
-const SWEEP_BATCH: i64 = 100;
+/// The runs whose data the sweep deletes in one batch.
+const DATA_BATCH: usize = 100;
 
-/// How long one sweep keeps starting batches of data deletions: a backlog
-/// is worked off over several sweeps.
-const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+/// The runs the sweep expires in one batch.
+const RUN_BATCH: usize = 1_000;
+
+/// How long one sweep keeps starting batches: a backlog is worked off over
+/// several sweeps.
+const SWEEP_BUDGET: Duration = Duration::from_secs(60);
 
 /// The channel stream chunks are announced on, as world-postgres's
 /// streamer names it.
@@ -134,32 +146,45 @@ pub(super) struct Retention {
     pub(super) metadata_ms: Option<u64>,
 }
 
-/// One pass of the retention sweep: the data deletions, then the expiries
-/// that are due at `now`. Returns the lock slots the expiries handed on,
-/// for their runs to be woken.
+/// One pass of the retention sweep that starts at `now`: the data deletions,
+/// then the expiries that are due. It wakes the runs handed lock slots with
+/// `jobs`.
 pub(super) async fn sweep(
     db: &Db,
     retention: Retention,
     now: Timestamp,
-) -> Result<Vec<LockHandoff>, String> {
-    let mut handoffs = Vec::new();
-    let started = std::time::Instant::now();
+    jobs: Option<&Jobs>,
+) -> Result<(), String> {
+    sweep_within(db, retention, now, jobs, SWEEP_BUDGET).await
+}
+
+/// A pass of the sweep that starts no further batch once `budget` has
+/// passed. The two halves share it, and each gets at least one batch, so a
+/// backlog of data deletions doesn't hold back the runs' own.
+async fn sweep_within(
+    db: &Db,
+    retention: Retention,
+    now: Timestamp,
+    jobs: Option<&Jobs>,
+    budget: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    // What is due is due at `now`, and each deletion happens at its own time.
+    let clock = || {
+        let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        Timestamp(now.0.saturating_add(elapsed))
+    };
     if let Some(data_ms) = retention.data_ms {
-        let before = now.0.saturating_sub(data_ms as i64);
+        let mut filter = db.sql();
+        filter.push(" AND r.expired_at IS NULL");
+        let mut due = DueRuns::new(now, data_ms, filter, DATA_BATCH);
         loop {
-            let mut sql = db.sql();
-            sql.push("SELECT id FROM workflow.workflow_runs WHERE completed_at IS NOT NULL AND expired_at IS NULL AND completed_at <= ")
-                .time(before)
-                .push(" AND (app_prefix IS NULL OR app_prefix = ")
-                .text(&db.scope)
-                .push(") ORDER BY completed_at LIMIT ")
-                .int(SWEEP_BATCH);
-            let ids = ids(db, sql).await?;
-            for run_id in &ids {
+            let batch = due.next(db).await?;
+            for run_id in &batch {
                 let call = RulesCall::RunsDeleteData(RunsDeleteDataParams {
                     run_id: RunId(run_id.clone()),
                 });
-                if let Err(error) = db.answer(now, call).await {
+                if let Err(error) = db.answer(clock(), call).await {
                     tracing::warn!(
                         run_id,
                         error = %error.message,
@@ -167,55 +192,158 @@ pub(super) async fn sweep(
                     );
                 }
             }
-            if (ids.len() as i64) < SWEEP_BATCH || started.elapsed() > SWEEP_BUDGET {
+            if batch.len() < DATA_BATCH || started.elapsed() >= budget {
                 break;
             }
         }
     }
     let mut sql = db.sql();
     sql.push("SELECT DISTINCT h.run_id FROM workflow.workflow_hooks h JOIN workflow.workflow_runs r ON r.id = h.run_id WHERE r.completed_at IS NOT NULL AND h.token_retention_until <= ")
-        .time(now.0)
-        .push(" LIMIT ")
-        .int(SWEEP_BATCH * 10);
-    let mut due = ids(db, sql).await?;
-    if let Some(metadata_ms) = retention.metadata_ms {
-        let mut sql = db.sql();
-        sql.push("SELECT id FROM workflow.workflow_runs WHERE completed_at IS NOT NULL AND completed_at <= ")
-            .time(now.0.saturating_sub(metadata_ms as i64))
-            .push(" AND (app_prefix IS NULL OR app_prefix = ")
-            .text(&db.scope)
-            .push(") ORDER BY completed_at LIMIT ")
-            .int(SWEEP_BATCH * 10);
-        due.extend(ids(db, sql).await?);
+        .time(now.0);
+    push_in_scope(&mut sql, &db.scope);
+    sql.push(" LIMIT ").int(RUN_BATCH as i64);
+    for row in rows(db, sql).await? {
+        let run_id = row.try_get(0).map_err(|error| error.to_string())?;
+        expire(db, clock(), run_id, jobs).await;
     }
-    due.sort();
-    due.dedup();
-    for run_id in due {
-        let call = RulesCall::RunsExpire(RunsExpireParams {
-            run_id: RunId(run_id.clone()),
-        });
-        match db.call(now, call).await {
-            (Ok(_), released) => handoffs.extend(released),
-            (Err(error), _) => {
-                tracing::warn!(run_id, error = %error.message, "[world-postgres] failed to expire a run")
+    if let Some(metadata_ms) = retention.metadata_ms {
+        // A run is kept while a hook of it retains its token.
+        let mut filter = db.sql();
+        filter
+            .push(" AND NOT EXISTS (SELECT 1 FROM workflow.workflow_hooks h WHERE h.run_id = r.id AND h.token_retention_until > ")
+            .time(now.0)
+            .push(")");
+        let mut due = DueRuns::new(now, metadata_ms, filter, RUN_BATCH);
+        loop {
+            let batch = due.next(db).await?;
+            let full = batch.len() == RUN_BATCH;
+            for run_id in batch {
+                // `runs.expire` also keeps it while its ID could create it
+                // again.
+                if refused_from(&run_id).is_none_or(|at| at <= now) {
+                    expire(db, clock(), run_id, jobs).await;
+                }
+            }
+            if !full || started.elapsed() >= budget {
+                break;
             }
         }
     }
-    Ok(handoffs)
+    Ok(())
 }
 
-/// The IDs a query reads.
-async fn ids(db: &Db, sql: Sql) -> Result<Vec<String>, String> {
-    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
+/// Expires a run, and wakes the runs it hands lock slots to.
+async fn expire(db: &Db, now: Timestamp, run_id: String, jobs: Option<&Jobs>) {
+    let call = RulesCall::RunsExpire(RunsExpireParams {
+        run_id: RunId(run_id.clone()),
+    });
+    let (result, handoffs) = db.call(now, call).await;
+    if let Err(error) = result {
+        tracing::warn!(run_id, error = %error.message, "[world-postgres] failed to expire a run");
+    }
+    if let Some(jobs) = jobs {
+        wake(jobs, handoffs).await;
+    }
+}
+
+/// Queues the runs handed lock slots.
+async fn wake(jobs: &Jobs, handoffs: Vec<LockHandoff>) {
+    for handoff in handoffs {
+        let Some(workflow_name) = &handoff.workflow_name else {
+            continue;
+        };
+        let message = WorkflowInvokePayload {
+            run_id: handoff.run_id.clone(),
+            ..WorkflowInvokePayload::default()
+        };
+        let input = QueueInput {
+            queue_name: workflow_queue_name(&jobs.own_prefix, workflow_name),
+            message: QueuePayload::Invoke(Box::new(message)),
+            opts: QueueOptions::default(),
+        };
+        if let Err(error) = jobs.queue(input, None).await {
+            tracing::warn!(run_id = %handoff.run_id, error = %error.message, "[world-postgres] failed to wake a run handed a lock slot");
+        }
+    }
+}
+
+/// The app's runs that ended before a time, oldest first, a batch at a time.
+/// Each batch goes on after the last, so a run the sweep can't handle is
+/// tried once a pass and holds back no other.
+struct DueRuns {
+    /// The latest end that is due, in Unix milliseconds.
+    before: i64,
+    /// A further condition on the run `r`, as ` AND` and SQL text.
+    filter: String,
+    limit: usize,
+    /// The end, in Unix microseconds, and ID of the last run read.
+    last: Option<(i64, String)>,
+}
+
+impl DueRuns {
+    /// The runs that ended `retention_ms` before `now` and meet `filter`.
+    fn new(now: Timestamp, retention_ms: u64, filter: Sql, limit: usize) -> Self {
+        let retention_ms = i64::try_from(retention_ms).unwrap_or(i64::MAX);
+        DueRuns {
+            before: now.0.saturating_sub(retention_ms),
+            filter: filter.into_string(),
+            limit,
+            last: None,
+        }
+    }
+
+    /// The next batch. One shorter than the limit is the last.
+    async fn next(&mut self, db: &Db) -> Result<Vec<String>, String> {
+        let mut sql = db.sql();
+        sql.push("SELECT r.id, (extract(epoch FROM r.completed_at) * 1000000)::int8 FROM workflow.workflow_runs r WHERE r.completed_at IS NOT NULL AND r.completed_at <= ")
+            .time(self.before)
+            .push(" AND r.status IN ('completed', 'failed', 'cancelled')");
+        push_in_scope(&mut sql, &db.scope);
+        sql.push_raw(&self.filter);
+        if let Some((at, id)) = &self.last {
+            sql.push(" AND (r.completed_at, r.id) > (TIMESTAMPTZ 'epoch' + (")
+                .int(*at)
+                .push(")::int8 * INTERVAL '1 microsecond', ")
+                .text(id)
+                .push(")");
+        }
+        sql.push(" ORDER BY r.completed_at, r.id LIMIT ")
+            .int(self.limit as i64);
+        let runs = rows(db, sql)
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get(1)?, row.try_get(0)?)))
+            .collect::<Result<Vec<(i64, String)>, sqlx::Error>>()
+            .map_err(|error| error.to_string())?;
+        if let Some(last) = runs.last() {
+            self.last = Some(last.clone());
+        }
+        Ok(runs.into_iter().map(|(_, id)| id).collect())
+    }
+}
+
+/// Appends the condition that the run `r` is the app's whose base job prefix
+/// is `scope`, as world-postgres's `inScope` decides it: stamped with it as
+/// its `app_prefix`, or, without that stamp, created under it as its
+/// `job_prefix`, alone or with the run's deployment ID, or without either.
+fn push_in_scope(sql: &mut Sql, scope: &str) {
+    sql.push(" AND (r.app_prefix = ")
+        .text(scope)
+        .push(" OR (r.app_prefix IS NULL AND (r.job_prefix IS NULL OR r.job_prefix = ")
+        .text(scope)
+        .push(" OR (r.deployment_id <> ")
+        .text(UNPINNED_DEPLOYMENT_ID)
+        .push(" AND r.job_prefix = ")
+        .text(scope)
+        .push(" || r.deployment_id || '_'))))");
+}
+
+/// The rows a query reads.
+async fn rows(db: &Db, sql: Sql) -> Result<Vec<PgRow>, String> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
         .fetch_all(&db.pool)
         .await
-        .map_err(|error| error.to_string())?;
-    rows.iter()
-        .map(|row| {
-            row.try_get::<String, _>(0)
-                .map_err(|error| error.to_string())
-        })
-        .collect()
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
