@@ -34,6 +34,8 @@ pub(crate) enum Json {
     Number(f64),
     String(Str),
     Array(Vec<Json>),
+    /// An object's entries as the text holds them, repeated keys included:
+    /// [`js_order`] gives those `JSON.parse` keeps.
     Object(Vec<(Str, Json)>),
 }
 
@@ -130,13 +132,16 @@ fn item(value: Json) -> Result<Item, StateError> {
         Json::Number(n) => Item::Primitive(Primitive::Number(number_bits(n))),
         Json::String(s) => Item::Primitive(Primitive::String(s)),
         Json::Object(entries) => {
+            // A repeated key's earlier values are dropped before any is read
+            // as an index: `JSON.parse` never returns them.
+            let entries = js_order(entries);
             let mut object = Vec::with_capacity(entries.len());
             for (key, value) in entries {
                 object.push((key, as_ref(&value)?));
             }
             Item::Object {
                 null_proto: false,
-                entries: js_order(object),
+                entries: object,
             }
         }
         Json::Array(values) => match values.first() {
@@ -409,11 +414,7 @@ impl Parser<'_> {
                         self.expect(b':')?;
                         self.space();
                         let value = self.value()?;
-                        // JSON.parse keeps a repeated key's last value.
-                        match entries.iter_mut().find(|(k, _)| *k == key) {
-                            Some(entry) => entry.1 = value,
-                            None => entries.push((key, value)),
-                        }
+                        entries.push((key, value));
                         self.space();
                         match self.peek() {
                             Some(b',') => self.at += 1,
@@ -668,6 +669,151 @@ mod tests {
         write_string(&lone, &mut out);
         assert_eq!(out, "\"\\ud800\"");
         assert_eq!(json_string_len(&lone), 8);
+    }
+
+    /// The entries of the object a payload's first item is, or `None` when
+    /// the payload is refused.
+    fn entries(text: &str) -> Option<Vec<(Str, i64)>> {
+        match parse_items(text.as_bytes()).ok()?.items.swap_remove(0) {
+            Item::Object { entries, .. } => Some(entries),
+            item => panic!("not an object: {item:?}"),
+        }
+    }
+
+    #[test]
+    fn objects_keep_the_entries_json_parse_does() {
+        // Each expectation is `Object.entries(JSON.parse(text)[0])`.
+        for (text, want) in [
+            (r#"[{}]"#, &[][..]),
+            (r#"[{"a":1,"b":2,"a":3}]"#, &[("a", 3), ("b", 2)]),
+            // Integer keys come first, ascending, wherever they were written.
+            (
+                r#"[{"b":1,"10":2,"9":3,"01":4,"10":5,"-1":6,"4294967294":7,"4294967295":8}]"#,
+                &[
+                    ("9", 3),
+                    ("10", 5),
+                    ("4294967294", 7),
+                    ("b", 1),
+                    ("01", 4),
+                    ("-1", 6),
+                    ("4294967295", 8),
+                ],
+            ),
+            // An escaped key is the key it spells.
+            (
+                r#"[{"é":1,"x":2,"\u00e9":3,"\ud83d\ude00":4,"😀":5,"\u0031":6,"1":7}]"#,
+                &[("1", 7), ("é", 3), ("x", 2), ("😀", 5)],
+            ),
+            // `é` composed and decomposed are two keys.
+            (
+                "[{\"\u{e9}\":1,\"e\u{301}\":2}]",
+                &[("\u{e9}", 1), ("e\u{301}", 2)],
+            ),
+            (
+                r#"[{"":1,"__proto__":2,"":3,"__proto__":4}]"#,
+                &[("", 3), ("__proto__", 4)],
+            ),
+            // A repeated key's earlier value is never read, whatever it is.
+            (r#"[{"a":"x","b":2,"a":1}]"#, &[("a", 1), ("b", 2)]),
+            (r#"[{"a":{"n":[1.5]},"a":[],"a":1}]"#, &[("a", 1)]),
+        ] {
+            let want: Vec<(Str, i64)> = want.iter().map(|(k, v)| (utf16(k), *v)).collect();
+            assert_eq!(entries(text), Some(want), "{text}");
+        }
+        // Lone surrogates are keys of their own.
+        let lone = entries(r#"[{"\ud800":1,"\udc00":2,"\ud800":3}]"#).expect("an object");
+        assert_eq!(lone, [(vec![0xd800].into(), 3), (vec![0xdc00].into(), 2)]);
+        for text in [
+            r#"[{"a":1,"a":"x"}]"#,
+            r#"[{"a":"x"}]"#,
+            // A dropped value is still JSON.
+            r#"[{"a":tru,"a":1}]"#,
+        ] {
+            assert_eq!(entries(text), None, "{text}");
+        }
+    }
+
+    /// Setting an object's keys one by one, each looked for among those
+    /// before it, is what `js_order` stands for.
+    #[test]
+    fn objects_read_as_keys_set_one_by_one() {
+        let keys = [
+            "a",
+            "b",
+            "0",
+            "1",
+            "2",
+            "10",
+            "01",
+            "-1",
+            "",
+            "é",
+            "e\u{301}",
+            "😀",
+            "__proto__",
+            "length",
+            "4294967294",
+            "4294967295",
+            "1.0",
+            "A",
+        ];
+        let values = [
+            "1",
+            "2",
+            "-1",
+            "-7",
+            "1.5",
+            "\"x\"",
+            "null",
+            "[1]",
+            "{\"a\":1}",
+        ];
+        let mut state = 7u64;
+        let mut next = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let (mut read, mut refused) = (0, 0);
+        for round in 0..4_000 {
+            let mut text = String::from("[{");
+            let mut set: Vec<(Str, &str)> = Vec::new();
+            for at in 0..next(12) {
+                let key = keys[next(keys.len())];
+                // Few values are not indices, so that most objects are read.
+                let value = values[next(if round % 2 == 0 { 4 } else { values.len() })];
+                if at > 0 {
+                    text.push(',');
+                }
+                if next(2) == 0 {
+                    write_string(&utf16(key), &mut text);
+                } else {
+                    text.push('"');
+                    for unit in key.encode_utf16() {
+                        text.push_str(&format!("\\u{unit:04x}"));
+                    }
+                    text.push('"');
+                }
+                text.push(':');
+                text.push_str(value);
+                set_key(&mut set, utf16(key), value);
+            }
+            text.push_str("}]");
+            let want = set
+                .into_iter()
+                .map(|(key, value)| Some((key, value.parse().ok()?)))
+                .collect::<Option<Vec<(Str, i64)>>>();
+            match want {
+                Some(_) => read += 1,
+                None => refused += 1,
+            }
+            assert_eq!(entries(&text), want, "{text}");
+        }
+        assert!(
+            read > 1_000 && refused > 1_000,
+            "{read} read, {refused} refused"
+        );
     }
 
     #[test]
