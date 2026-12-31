@@ -675,7 +675,10 @@ mod tests {
     fn escapes_hold_four_hexadecimal_digits() {
         assert!(parse_json(r#""\u0041""#).is_ok());
         for malformed in [r"\u+041", r"\u 41", r"\u41", r"\u004g"] {
-            assert!(parse_json(&format!("\"{malformed}\"")).is_err(), "{malformed}");
+            assert!(
+                parse_json(&format!("\"{malformed}\"")).is_err(),
+                "{malformed}"
+            );
         }
     }
 
