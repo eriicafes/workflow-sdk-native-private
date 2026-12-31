@@ -20,6 +20,11 @@ use crate::worlds::postgres::testing::{database_url, drop_storage, open};
 use crate::worlds::postgres::world::Storage;
 use crate::worlds::streamer::WriterPosition;
 
+const POSITION: WriterPosition<'static> = WriterPosition {
+    writer_id: "wrtr_1",
+    chunk_seq: 0,
+};
+
 #[tokio::test(flavor = "multi_thread")]
 async fn streams_read_from_index_zero_and_end_at_their_close() {
     let Some(url) = database_url() else {
@@ -202,7 +207,7 @@ async fn a_deletion_that_waits_for_a_stream_write_deletes_its_chunks() {
         let Some((world, run_id, name)) = world_with_run().await else {
             return;
         };
-        let mut writer = Session::new(&world.db.pool).await.ok().unwrap();
+        let mut writer = Session::new(&world.db.pool).await.unwrap();
         let chunks = [b"late".to_vec().into()];
         let append = append_in(
             &world.db,
@@ -217,7 +222,7 @@ async fn a_deletion_that_waits_for_a_stream_write_deletes_its_chunks() {
             panic!("{deletion:?}: the write was refused");
         };
 
-        let deleting = Session::new(&world.db.pool).await.ok().unwrap();
+        let deleting = Session::new(&world.db.pool).await.unwrap();
         let deletion_sql = deletion.sql(&world, &run_id);
         let deleting = tokio::spawn(async move { deleting.commit(&deletion_sql).await });
         waiting(&world).await;
@@ -237,7 +242,7 @@ async fn a_stream_write_that_waits_for_a_deletion_is_dropped() {
             let Some((world, run_id, name)) = world_with_run().await else {
                 return;
             };
-            let mut deleting = Session::new(&world.db.pool).await.ok().unwrap();
+            let mut deleting = Session::new(&world.db.pool).await.unwrap();
             deleting.run(&deletion.sql(&world, &run_id)).await.unwrap();
             let writing = tokio::spawn({
                 let (world, run_id) = (world.clone(), run_id.clone());
@@ -257,11 +262,6 @@ async fn a_stream_write_that_waits_for_a_deletion_is_dropped() {
         }
     }
 }
-
-const POSITION: WriterPosition<'static> = WriterPosition {
-    writer_id: "wrtr_1",
-    chunk_seq: 0,
-};
 
 /// Storage with a run, and the name of a stream of it.
 async fn world_with_run() -> Option<(Storage, String, String)> {
