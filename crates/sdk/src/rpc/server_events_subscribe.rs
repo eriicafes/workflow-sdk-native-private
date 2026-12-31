@@ -21,7 +21,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// Answers `GET <base>/rpc/events.subscribe?runId=&afterSlot=`: the run's
 /// events after slot `afterSlot` from the World's feed, in frames as they
 /// commit, until the World's feed ends or fails or the reader goes.
-pub(super) fn feed(world: Arc<dyn World>, uri: &Uri) -> http::Response<Body> {
+pub(super) async fn feed(world: Arc<dyn World>, uri: &Uri) -> http::Response<Body> {
     let Some(run_id) = query(uri, "runId").filter(|id| !id.is_empty()) else {
         return refuse(StatusCode::BAD_REQUEST, "runId is required");
     };
@@ -35,8 +35,7 @@ pub(super) fn feed(world: Arc<dyn World>, uri: &Uri) -> http::Response<Body> {
         run_id: RunId(run_id),
         after_slot,
     };
-    tokio::spawn(send_feed(world, input, sender));
-    Body::streaming(receiver)
+    Body::streaming(send_feed(world, input, sender), receiver).await
 }
 
 /// Sends the World's feed of a run in frames until it ends or fails, or the

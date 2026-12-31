@@ -13,6 +13,7 @@ use ciborium::value::Value;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::Value as Json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -393,6 +394,82 @@ async fn stream_reads_answer_on_http_types() {
             (Some(Value::Text("end".into())), Vec::new()),
         ]
     );
+}
+
+/// The bytes on the wire of stream reads of what is already stored: the head
+/// and, in HTTP chunks, a page's frames with the end.
+#[tokio::test]
+async fn a_stored_stream_is_read_as_the_same_bytes() {
+    let world = LocalWorld::open_temp(Idle);
+    let base = serve(world.clone(), Some(TOKEN)).await;
+    let run = create_run(&base, "wire").await;
+    let input = |name: &str| StreamsCloseInput {
+        run_id: RunId(run.clone()),
+        name: name.into(),
+    };
+    let write = |name: &str, chunks: &[&[u8]]| StreamsWriteMultiInput {
+        run_id: RunId(run.clone()),
+        name: name.into(),
+        chunks: chunks.iter().map(|c| Payload::from(c.to_vec())).collect(),
+    };
+    let streams = world.streams();
+    streams.close(input("empty")).await.unwrap();
+    let chunks: [&[u8]; 3] = [b"a", b"", b"ccc"];
+    streams.write_multi(write("three", &chunks)).await.unwrap();
+    streams.close(input("three")).await.unwrap();
+
+    let end = b"\0\0\0\x0a\xa1dtypecend\0\0\0\0";
+    let three = [
+        &b"\0\0\0\x1f\xa3dtypefchunkseindex\0inumChunks\x03\0\0\0\x10"[..],
+        b"\0\0\0\x01a\0\0\0\0\0\0\0\x03ccc",
+        end,
+    ]
+    .concat();
+    let address = base
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap();
+    // Read again and again on one connection, which each read leaves whole.
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    for (name, frames) in [
+        ("empty", &end[..]),
+        ("three", &three),
+        ("empty", &end[..]),
+        ("three", &three),
+    ] {
+        let request = format!(
+            "GET /v1/workflow/rpc/streams.read?runId={run}&name={name} HTTP/1.1\r\n\
+             host: {address}\r\nauthorization: Bearer {TOKEN}\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n0\r\n\r\n") {
+            assert_ne!(socket.read_buf(&mut answer).await.unwrap(), 0);
+        }
+        let split = answer.windows(4).position(|end| end == b"\r\n\r\n");
+        let (head, body) = answer.split_at(split.unwrap() + 4);
+        let head: Vec<&str> = std::str::from_utf8(head)
+            .unwrap()
+            .split("\r\n")
+            .filter(|line| !line.starts_with("date: "))
+            .collect();
+        assert_eq!(
+            head,
+            [
+                "HTTP/1.1 200 OK",
+                "content-type: application/octet-stream",
+                "cache-control: no-store",
+                "x-accel-buffering: no",
+                "transfer-encoding: chunked",
+                "",
+                "",
+            ]
+        );
+        let size = format!("{:X}\r\n", frames.len());
+        let expected = [size.as_bytes(), frames, b"\r\n0\r\n\r\n"].concat();
+        assert_eq!(body, expected, "{name}");
+    }
 }
 
 #[tokio::test]

@@ -87,13 +87,13 @@ impl Server {
         match (request.method(), method) {
             (_, "") => refuse(StatusCode::NOT_FOUND, "not an RPC path"),
             (&http::Method::GET, "streams.read") => {
-                server_streams_read::read(self.world.clone(), uri)
+                server_streams_read::read(self.world.clone(), uri).await
             }
             (&http::Method::GET, "streams.writeSession") => {
                 server_streams_write_session::upgrade(self.world.clone(), request)
             }
             (&http::Method::GET, "events.subscribe") => {
-                server_events_subscribe::feed(self.world.clone(), uri)
+                server_events_subscribe::feed(self.world.clone(), uri).await
             }
             (&http::Method::POST, method) => self.call(method, &request).await,
             _ => {
