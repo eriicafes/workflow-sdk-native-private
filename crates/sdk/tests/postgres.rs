@@ -16,10 +16,11 @@ use workflow::worlds::postgres::{
 use workflow::worlds::{
     AnalyticsAttributesListInput, AnalyticsEventsGetManyInput, AnalyticsEventsListInput,
     AnalyticsHooksListInput, AnalyticsRunsGetInput, AnalyticsRunsListInput, AnalyticsStepsGetInput,
-    AnalyticsStepsListInput, AnalyticsWaitsListInput, BoxFuture, EventsSubscribeInput, Executor,
-    HooksGetByTokenInput, PaginationOptions, Queue, QueueHandlerResult, QueueInput, QueueMeta,
-    QueueOptions, QueuePayload, ResolveData, RunsGetManyInput, RunsWaitForTerminalStatusInput,
-    Runtime, Storage, World,
+    AnalyticsStepsListInput, AnalyticsWaitsListInput, BoxFuture, EventsListByCorrelationIdInput,
+    EventsSubscribeInput, Executor, HooksGetByTokenInput, HooksListInput, PaginationOptions, Queue,
+    QueueHandlerResult, QueueInput, QueueMeta, QueueOptions, QueuePayload, ResolveData,
+    RunsGetManyInput, RunsListInput, RunsWaitForTerminalStatusInput, Runtime, StepsListInput,
+    Storage, World,
 };
 use workflow::{Registry, StartOptions, WorkflowRunStatus, step, workflow};
 use workflow_sdk_rs_core::protocol::ids::RunId;
@@ -439,6 +440,63 @@ async fn the_sweep_deletes_the_data_of_ended_runs() {
         (true, true, 0)
     );
     assert_eq!(run.status().await.unwrap(), WorkflowRunStatus::Completed);
+    world.close().await;
+}
+
+/// A list that names no limit answers pages of the sizes world-postgres's
+/// storage does.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_have_world_postgres_default_page_sizes() {
+    let Some(config) = config("pages") else {
+        return;
+    };
+    let schema = config.schema.clone().unwrap();
+    let world = PostgresWorld::open(config).await.unwrap();
+    let run = workflow::start_on(&world, greet, "ada".to_owned())
+        .await
+        .unwrap();
+    let run_id = RunId(run.run_id().to_owned());
+    // Rows enough for more than a page of each, made of the run's own.
+    let rows = format!(
+        "INSERT INTO {schema}.workflow_runs SELECT (jsonb_populate_record(r, jsonb_build_object('id', r.id || n))).* FROM {schema}.workflow_runs r, generate_series(1, 200) n;
+        INSERT INTO {schema}.workflow_steps (run_id, step_id, step_name, status, attempt) SELECT '{0}', 'step_' || n, 'shout', 'pending', 0 FROM generate_series(1, 200) n;
+        INSERT INTO {schema}.workflow_hooks (run_id, hook_id, token, owner_id, project_id, environment) SELECT '{0}', 'hook_' || n, 'token_' || n, '', '', '' FROM generate_series(1, 200) n;
+        INSERT INTO {schema}.workflow_events (id, run_id, type, correlation_id) SELECT 'evnt_' || lpad(n::text, 26, '0'), '{0}', 'step_started', 'step_1' FROM generate_series(1000, 1199) n",
+        run_id.0
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(rows))
+        .execute(world.pool())
+        .await
+        .unwrap();
+    let runs = world.runs().list(RunsListInput::default()).await.unwrap();
+    let steps = world
+        .steps()
+        .list(StepsListInput {
+            run_id: run_id.clone(),
+            pagination: PaginationOptions::default(),
+            resolve_data: ResolveData::None,
+        })
+        .await
+        .unwrap();
+    let hooks = world.hooks().list(HooksListInput::default()).await.unwrap();
+    let events = world
+        .events()
+        .list_by_correlation_id(EventsListByCorrelationIdInput {
+            run_id,
+            correlation_id: "step_1".into(),
+            pagination: PaginationOptions::default(),
+            resolve_data: ResolveData::None,
+        })
+        .await
+        .unwrap();
+    assert!(runs.has_more && steps.has_more && hooks.has_more && events.has_more);
+    let pages = [
+        runs.data.len(),
+        steps.data.len(),
+        hooks.data.len(),
+        events.data.len(),
+    ];
+    assert_eq!(pages, [20, 20, 100, 100]);
     world.close().await;
 }
 

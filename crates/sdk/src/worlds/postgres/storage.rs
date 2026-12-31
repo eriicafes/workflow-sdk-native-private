@@ -25,12 +25,13 @@ use super::codec::Sql;
 use super::store::{Db, Fail, Session};
 use super::{notify, sql, streamer};
 
-/// The page size of `runs.list` when the call names none.
-const RUNS_PAGE_LIMIT: u32 = 200;
-
-/// The page size of `steps.list`, `hooks.list` and
-/// `events.listByCorrelationId` when the call names none.
+/// The page size of `runs.list` and `steps.list` when the call names none,
+/// as world-postgres's.
 const DEFAULT_PAGE_LIMIT: u32 = 20;
+
+/// The page size of `hooks.list` and `events.listByCorrelationId` when the
+/// call names none, as world-postgres's.
+const LONG_PAGE_LIMIT: u32 = 100;
 
 /// The most runs one `runs.deleteDataMany` takes.
 const DELETE_RUNS_DATA_MAX_RUN_IDS: usize = 100;
@@ -323,7 +324,7 @@ impl Db {
                         &input.run_id.0,
                         Some(&input.correlation_id),
                         pagination,
-                        pagination.limit.unwrap_or(DEFAULT_PAGE_LIMIT),
+                        pagination.limit.unwrap_or(LONG_PAGE_LIMIT),
                     )
                     .await
                     .map_err(fail)?;
@@ -375,7 +376,7 @@ impl Db {
                         ("h.created_at", "h.hook_id"),
                         Some(filter),
                         &pagination,
-                        DEFAULT_PAGE_LIMIT,
+                        LONG_PAGE_LIMIT,
                     )
                     .await
                     .map_err(fail)?;
@@ -440,7 +441,7 @@ impl Db {
                 ("r.created_at", "r.id"),
                 Some(filter),
                 &input.pagination,
-                RUNS_PAGE_LIMIT,
+                DEFAULT_PAGE_LIMIT,
             )
             .await
             .map_err(Fail::into_world)?;
