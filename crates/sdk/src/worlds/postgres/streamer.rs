@@ -5,7 +5,9 @@
 //!
 //! A write takes the stream's advisory lock, so writers in every process
 //! append in order, and reads its run's row `FOR SHARE`, so it waits for a
-//! purge of the run's data. Writes to a run whose data was deleted, or that
+//! purge of the run's data or a deletion of the run. A deletion leaves no row
+//! to read but a tombstone, which a statement of its own looks for: the one
+//! that waited doesn't see it. Writes to a run whose data was deleted, or that
 //! the retention sweep deleted, are dropped, as world-postgres drops them.
 //! Nothing is appended after a stream's end. What each writer has stored is
 //! kept in `workflow_stream_writers`, so a write sent again stores nothing
@@ -97,21 +99,21 @@ async fn append_in(
         .text(name)
         .push(" AND eof) AS ended, COALESCE((SELECT expired_at IS NOT NULL FROM workflow.workflow_runs WHERE id = ")
         .text(run_id)
-        .push(" FOR SHARE), false) AS purged, EXISTS (SELECT 1 FROM workflow.workflow_swept_runs WHERE run_id = ")
-        .text(run_id)
-        .push(") AS swept, COALESCE((SELECT stored FROM workflow.workflow_stream_writers WHERE stream_id = ")
+        .push(" FOR SHARE), false) AS purged, COALESCE((SELECT stored FROM workflow.workflow_stream_writers WHERE stream_id = ")
         .text(name)
         .push(" AND writer_id = ")
         .text(writer.map_or("", |writer| writer.writer_id))
-        .push("), 0) AS stored");
+        .push("), 0) AS stored;\nSELECT EXISTS (SELECT 1 FROM workflow.workflow_swept_runs WHERE run_id = ")
+        .text(run_id)
+        .push(") AS swept");
     let rows = session.run(sql.as_str()).await?;
-    let Some(row) = rows.iter().find(|row| row.len() == 5) else {
+    let [.., row, swept] = rows.as_slice() else {
         return Err(Fail::Store("the stream's head was not read".into()));
     };
     let head: Option<String> = row.try_get("head")?;
     let ended: bool = row.try_get("ended")?;
     let purged: bool = row.try_get("purged")?;
-    let swept: bool = row.try_get("swept")?;
+    let swept: bool = swept.try_get("swept")?;
     if ended || purged || swept {
         if purged || swept {
             tracing::debug!(
