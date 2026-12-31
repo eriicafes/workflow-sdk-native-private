@@ -1,3 +1,5 @@
+//! Stream reads over the stream read route, against a scripted server.
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

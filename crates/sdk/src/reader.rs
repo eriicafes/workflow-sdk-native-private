@@ -681,6 +681,7 @@ impl<T: DeserializeOwned> ReaderState<T> {
         if let Some(keys) = &stream.keys {
             return Ok(keys.clone());
         }
+        // The pager isn't Sync, so no borrow of it is held over the lookup.
         let (world, run_id) = (stream.pager.world.clone(), stream.pager.run_id.clone());
         let started = SystemTime::now();
         let looked_up = lookup_keys(&world, &run_id, stream.deployment_id.as_deref()).await;
