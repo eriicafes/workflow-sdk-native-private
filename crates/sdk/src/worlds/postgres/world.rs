@@ -154,6 +154,7 @@ impl Storage {
                     data_retention_ms: None,
                     metadata_retention_ms: retention.metadata_ms,
                 },
+                places: Default::default(),
             },
             retention,
             keys,
