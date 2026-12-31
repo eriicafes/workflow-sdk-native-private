@@ -295,7 +295,7 @@ impl Db {
                 let (values, has_more) = self
                     .entity_page(
                         &format!("{} FROM workflow.workflow_steps s", sql::step_object(true)),
-                        ("s.created_at", "s.step_id"),
+                        (Some("s.created_at"), "s.step_id"),
                         Some(filter),
                         &input.pagination,
                         DEFAULT_PAGE_LIMIT,
@@ -372,7 +372,7 @@ impl Db {
                 let (values, has_more) = self
                     .entity_page(
                         &format!("{} FROM workflow.workflow_hooks h", sql::hook_object(true)),
-                        ("h.created_at", "h.hook_id"),
+                        (None, "h.hook_id"),
                         Some(filter),
                         &pagination,
                         DEFAULT_PAGE_LIMIT,
@@ -388,7 +388,7 @@ impl Db {
                     data.iter_mut().for_each(Hook::strip_data);
                 }
                 let mut page = page_of(data, has_more);
-                set_entity_cursor(&mut page, |hook| (hook.created_at, &hook.hook_id.0));
+                page.cursor = page.data.last().map(|hook| hook.hook_id.0.clone());
                 Ok(ClientResult::Hooks(page))
             }
             ClientCall::StreamsClose(stream) => {
@@ -417,7 +417,8 @@ impl Db {
         }
     }
 
-    /// `runs.list`: runs newest first unless asked otherwise.
+    /// `runs.list`: runs by ID, the last first unless asked otherwise. Run
+    /// IDs are ULIDs, so that is newest first.
     async fn list_runs(&self, input: RunsListInput) -> Result<PaginatedResponse<Run>, WorldError> {
         let mut filter = self.sql();
         filter.push("true");
@@ -428,16 +429,21 @@ impl Db {
             if statuses.is_empty() {
                 return Ok(PaginatedResponse::default());
             }
-            let names: Vec<&str> = statuses.iter().map(|s| errors::status_name(*s)).collect();
-            filter
-                .push(" AND r.status::text = ANY(")
-                .text_array(&names)
-                .push(")");
+            // Compared as the enum, so the index on it serves the list: a
+            // text array would need a cast of the column.
+            filter.push(" AND r.status IN (");
+            for (index, status) in statuses.iter().enumerate() {
+                if index > 0 {
+                    filter.push(", ");
+                }
+                filter.text(errors::status_name(*status));
+            }
+            filter.push(")");
         }
         let (values, has_more) = self
             .entity_page(
                 &format!("{} FROM workflow.workflow_runs r", sql::run_object(true)),
-                ("r.created_at", "r.id"),
+                (None, "r.id"),
                 Some(filter),
                 &input.pagination,
                 RUNS_PAGE_LIMIT,
@@ -453,17 +459,19 @@ impl Db {
             data.iter_mut().for_each(Run::strip_data);
         }
         let mut page = page_of(data, has_more);
-        set_entity_cursor(&mut page, |run| (run.created_at, &run.run_id.0));
+        page.cursor = page.data.last().map(|run| run.run_id.0.clone());
         Ok(page)
     }
 
-    /// A page of an entity table ordered by `(created_at, id)`, newest
-    /// first unless asked otherwise, paged with `<ISO time>|<id>` cursors,
-    /// and whether more follow.
+    /// A page of an entity table in descending order unless asked otherwise,
+    /// and whether more follow. It is ordered by ID and paged with bare IDs,
+    /// or, for a table with a `time`, ordered by `(time, id)` and paged with
+    /// `<ISO time>|<id>` cursors. The database compares a cursor's ID and
+    /// orders the rows by the ID column's one collation, so they agree.
     async fn entity_page(
         &self,
         select: &str,
-        (time, id): (&str, &str),
+        (time, id): (Option<&str>, &str),
         filter: Option<Sql>,
         pagination: &PaginationOptions,
         default_limit: u32,
@@ -482,21 +490,27 @@ impl Db {
             Some(filter) => sql.push_raw(filter.as_str()),
             None => sql.push("true"),
         };
-        if let Some((at, cursor_id)) = parse_entity_cursor(pagination.cursor.as_deref()) {
-            sql.push(&format!(" AND ({time} {op} ")).time(at);
-            if let Some(cursor_id) = cursor_id {
-                sql.push(&format!(" OR ({time} = "))
-                    .time(at)
-                    .push(&format!(" AND {id} {op} "))
-                    .text(cursor_id)
-                    .push(")");
+        let cursor = pagination.cursor.as_deref();
+        if let Some(time) = time {
+            if let Some((at, cursor_id)) = parse_entity_cursor(cursor) {
+                sql.push(&format!(" AND ({time} {op} ")).time(at);
+                if let Some(cursor_id) = cursor_id {
+                    sql.push(&format!(" OR ({time} = "))
+                        .time(at)
+                        .push(&format!(" AND {id} {op} "))
+                        .text(cursor_id)
+                        .push(")");
+                }
+                sql.push(")");
             }
-            sql.push(")");
+            sql.push(&format!(" ORDER BY {time} {direction}, "));
+        } else {
+            if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+                sql.push(&format!(" AND {id} {op} ")).text(cursor);
+            }
+            sql.push(" ORDER BY ");
         }
-        sql.push(&format!(
-            " ORDER BY {time} {direction}, {id} {direction} LIMIT "
-        ))
-        .int(limit + 1);
+        sql.push(&format!("{id} {direction} LIMIT ")).int(limit + 1);
         let mut values = self.objects(sql).await?;
         let has_more = values.len() as i64 > limit;
         values.truncate(limit as usize);
@@ -598,12 +612,14 @@ impl Db {
     }
 }
 
-/// Appends the condition of an available hook, of the row `h`: not
-/// disposed of, and with its token retained or its run not ended.
+/// Appends the condition of an available hook, of the row `h`: with its
+/// token retained or its run not ended, and not disposed of. `OFFSET 0`
+/// keeps the planner from reading every active run and every disposal in the
+/// log to join them: a page looks up its own hooks'.
 fn available(sql: &mut Sql, now: Timestamp) {
-    sql.push("NOT EXISTS (SELECT 1 FROM workflow.workflow_events d WHERE d.type = 'hook_disposed' AND d.correlation_id = h.hook_id) AND (h.token_retention_until > ")
+    sql.push("(h.token_retention_until > ")
         .time(now.0)
-        .push(" OR EXISTS (SELECT 1 FROM workflow.workflow_runs hr WHERE hr.id = h.run_id AND hr.status IN ('pending', 'running')))");
+        .push(" OR EXISTS (SELECT 1 FROM workflow.workflow_runs hr WHERE hr.id = h.run_id AND hr.status IN ('pending', 'running') OFFSET 0)) AND NOT EXISTS (SELECT 1 FROM workflow.workflow_events d WHERE d.type = 'hook_disposed' AND d.correlation_id = h.hook_id OFFSET 0)");
 }
 
 /// A page of `data` without a cursor yet.
@@ -675,3 +691,7 @@ fn delete_data_invalid(message: String) -> WorldError {
         ..errors::world_error(400, "", message)
     }
 }
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod tests;
