@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::Value;
-use sqlx::Row;
 use workflow_sdk_rs_core::rules::refused_from;
 use workflow_sdk_rs_protocol::client::{ClientCall, ClientResult, StreamsGetChunksInput};
 use workflow_sdk_rs_protocol::ids::RunId;
@@ -13,9 +12,15 @@ use workflow_sdk_rs_protocol::world::{StreamsWriteMultiInput, WorldCall};
 
 use crate::worlds::postgres::config::Settings;
 use crate::worlds::postgres::retention::{Retention, sweep_within};
-use crate::worlds::postgres::testing::{database_url, drop_storage, open, schema};
+use crate::worlds::postgres::testing::{database_url, drop_storage, execute, open, schema, texts};
 use crate::worlds::postgres::world::Storage;
 use crate::worlds::postgres::{Config, PostgresWorld};
+
+/// A day, in milliseconds.
+const DAY: i64 = 86_400_000;
+
+/// When the seeded runs are swept, past the window of their IDs.
+const NOW: i64 = 1_742_984_105_076 + 30 * DAY;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn retention_deletes_data_then_runs_and_refuses_late_writes() {
@@ -192,124 +197,6 @@ async fn retention_deletes_data_then_runs_and_refuses_late_writes() {
     drop_storage(world).await;
 }
 
-/// A day, in milliseconds.
-const DAY: i64 = 86_400_000;
-
-/// When the seeded runs are swept, past the window of their IDs.
-const NOW: i64 = 1_742_984_105_076 + 30 * DAY;
-
-/// A run as the sweep finds it. The default ended ten days before [`NOW`],
-/// in the World's app, without a hook.
-#[derive(Clone, Debug)]
-struct Seed {
-    status: &'static str,
-    completed_at: Option<i64>,
-    app_prefix: Option<String>,
-    job_prefix: Option<String>,
-    deployment_id: &'static str,
-    /// The token retention of each of its hooks.
-    hooks: Vec<Option<i64>>,
-}
-
-impl Seed {
-    fn new(world: &Storage) -> Self {
-        Seed {
-            status: "completed",
-            completed_at: Some(NOW - 10 * DAY),
-            app_prefix: Some(world.db.scope.clone()),
-            job_prefix: Some(world.db.scope.clone()),
-            deployment_id: "postgres",
-            hooks: Vec::new(),
-        }
-    }
-}
-
-/// Runs SQL that names the World's schema as `workflow.`.
-async fn execute(world: &Storage, sql: &str) {
-    let mut text = world.db.sql();
-    text.push(sql);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(text.into_string()))
-        .execute(&world.db.pool)
-        .await
-        .unwrap_or_else(|error| panic!("{error}: {sql}"));
-}
-
-/// The text column a query reads, in SQL that names the World's schema as
-/// `workflow.`.
-async fn texts(world: &Storage, sql: &str) -> Vec<String> {
-    let mut text = world.db.sql();
-    text.push(sql);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(text.into_string()))
-        .fetch_all(&world.db.pool)
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| row.get(0))
-        .collect()
-}
-
-async fn run_ids(world: &Storage) -> BTreeSet<String> {
-    let ids = texts(world, "SELECT id FROM workflow.workflow_runs").await;
-    ids.into_iter().collect()
-}
-
-/// The ID of the `n`th seeded run, whose time is 30 days before [`NOW`].
-fn seed_id(n: usize) -> String {
-    format!("wrun_01JQ8Z5K3M{n:016}")
-}
-
-/// Stores the runs, each with data and an event, and returns their IDs.
-async fn seed(world: &Storage, seeds: &[Seed]) -> Vec<String> {
-    let ids: Vec<String> = (0..seeds.len()).map(seed_id).collect();
-    let mut runs = Vec::new();
-    let mut hooks = Vec::new();
-    let at = |at: i64| format!("TIMESTAMPTZ 'epoch' + {at} * INTERVAL '1 millisecond'");
-    let text = |value: &Option<String>| value.as_ref().map_or("NULL".into(), |v| format!("'{v}'"));
-    for (id, seed) in ids.iter().zip(seeds) {
-        runs.push(format!(
-            "('{id}', '{}', '{}', 'w', '9', '\\x00', {}, {}, {})",
-            seed.deployment_id,
-            seed.status,
-            text(&seed.app_prefix),
-            text(&seed.job_prefix),
-            seed.completed_at.map_or("NULL".into(), at),
-        ));
-        for (n, until) in seed.hooks.iter().enumerate() {
-            hooks.push(format!(
-                "('{id}', 'hook_{id}_{n}', 'token_{id}_{n}', '', '', '', {})",
-                until.map_or("NULL".into(), at)
-            ));
-        }
-    }
-    execute(
-        world,
-        &format!(
-            "INSERT INTO workflow.workflow_runs (id, deployment_id, status, name, spec_version, input_cbor, app_prefix, job_prefix, completed_at) VALUES {};
-             INSERT INTO workflow.workflow_events (id, type, run_id) SELECT 'evnt_' || right(id, 16), 'run_completed', id FROM workflow.workflow_runs",
-            runs.join(", ")
-        ),
-    )
-    .await;
-    if !hooks.is_empty() {
-        execute(
-            world,
-            &format!(
-                "INSERT INTO workflow.workflow_hooks (run_id, hook_id, token, owner_id, project_id, environment, token_retention_until) VALUES {}",
-                hooks.join(", ")
-            ),
-        )
-        .await;
-    }
-    ids
-}
-
-fn keep_runs(days: u64) -> Config {
-    Config {
-        metadata_retention: Some(Duration::from_millis(days * DAY as u64)),
-        ..Config::default()
-    }
-}
-
 /// Every combination of a run's end, status, app and hooks: the sweep
 /// deletes the runs world-postgres's selects, with their rows, and no other.
 #[tokio::test(flavor = "multi_thread")]
@@ -456,17 +343,12 @@ async fn runs_the_sweep_keeps_hold_back_no_other() {
         })
         .collect();
     let ids = seed(&world, &seeds).await;
-    execute(
-        &world,
-        &format!(
-            "CREATE SEQUENCE workflow.tries;
-             CREATE FUNCTION workflow.refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval(TG_ARGV[0]); RAISE 'refused'; END $$;
-             CREATE TRIGGER refuse BEFORE DELETE ON workflow.workflow_runs FOR EACH ROW WHEN (OLD.id >= '{}' AND OLD.id < '{}') EXECUTE FUNCTION workflow.refuse('workflow.tries')",
-            ids[retained],
-            ids[retained + failing]
-        ),
-    )
-    .await;
+    let failing_ids = format!(
+        "OLD.id >= '{}' AND OLD.id < '{}'",
+        ids[retained],
+        ids[retained + failing]
+    );
+    refuse(&world, "DELETE", &failing_ids).await;
     world.sweep(Timestamp(NOW), None).await.unwrap();
     assert_eq!(
         run_ids(&world).await,
@@ -508,16 +390,7 @@ async fn failing_data_deletions_hold_back_no_other() {
         .chain((0..5).map(|_| ended(8)))
         .collect();
     let ids = seed(&world, &seeds).await;
-    execute(
-        &world,
-        &format!(
-            "CREATE SEQUENCE workflow.tries;
-             CREATE FUNCTION workflow.refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval(TG_ARGV[0]); RAISE 'refused'; END $$;
-             CREATE TRIGGER refuse BEFORE UPDATE ON workflow.workflow_runs FOR EACH ROW WHEN (OLD.id < '{}') EXECUTE FUNCTION workflow.refuse('workflow.tries')",
-            ids[100]
-        ),
-    )
-    .await;
+    refuse(&world, "UPDATE", &format!("OLD.id < '{}'", ids[100])).await;
     world.sweep(Timestamp(NOW), None).await.unwrap();
     assert_eq!(
         run_ids(&world).await,
@@ -864,9 +737,7 @@ async fn a_sweep_leaves_the_runs_of_other_apps() {
     let Some(url) = database_url() else {
         return;
     };
-    let day = 86_400_000;
-    let now = 1_742_984_105_076 + 30 * day;
-    let week = Some(Duration::from_millis(7 * day as u64));
+    let week = Some(Duration::from_millis(7 * DAY as u64));
     for (name, data, metadata) in [("scope_data", week, None), ("scope_runs", None, week)] {
         let config = Config {
             data_retention: data,
@@ -874,48 +745,39 @@ async fn a_sweep_leaves_the_runs_of_other_apps() {
             ..Config::default()
         };
         let world = open(&url, name, config).await;
-        let scope = world.db.scope.clone();
-        let own = format!("'{scope}'");
+        let scope = &world.db.scope;
+        let own = Some(scope.clone());
+        let other = Some("other_".to_owned());
         // The run's app prefix, job prefix and deployment, and whether it is
         // the World's app's.
         let runs = [
             (own.clone(), own.clone(), "postgres", true),
-            ("NULL".into(), "NULL".into(), "postgres", true),
-            ("NULL".into(), own.clone(), "postgres", true),
-            ("NULL".into(), format!("'{scope}d1_'"), "d1", true),
-            ("'other_'".into(), "'other_'".into(), "postgres", false),
-            ("NULL".into(), "'other_'".into(), "postgres", false),
-            ("NULL".into(), format!("'{scope}d1_'"), "d2", false),
-            (
-                "NULL".into(),
-                format!("'{scope}postgres_'"),
-                "postgres",
-                false,
-            ),
+            (None, None, "postgres", true),
+            (None, own, "postgres", true),
+            (None, Some(format!("{scope}d1_")), "d1", true),
+            (other.clone(), other.clone(), "postgres", false),
+            (None, other, "postgres", false),
+            (None, Some(format!("{scope}d1_")), "d2", false),
+            (None, Some(format!("{scope}postgres_")), "postgres", false),
         ];
-        let mut others = Vec::new();
-        let mut sql = world.db.sql();
-        for (n, (app_prefix, job_prefix, deployment, is_own)) in runs.iter().enumerate() {
-            let id = format!("wrun_01JQ8Z5K3M{n:016}");
-            sql.push(&format!(
-                "INSERT INTO workflow.workflow_runs (id, deployment_id, status, name, spec_version, input_cbor, app_prefix, job_prefix, completed_at) VALUES ('{id}', '{deployment}', 'completed', 'w', '9', '\\x00', {app_prefix}, {job_prefix}, "
-            ))
-            .time(now - 10 * day)
-            .push(&format!(
-                "); INSERT INTO workflow.workflow_hooks (run_id, hook_id, token, owner_id, project_id, environment, token_retention_until) VALUES ('{id}', 'hook_{n}', 'token_{n}', '', '', '', "
-            ))
-            .time(now - day)
-            .push("); ");
-            if !is_own {
-                others.push(id);
-            }
-        }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.into_string()))
-            .execute(&world.db.pool)
-            .await
-            .unwrap();
+        let seeds = runs
+            .clone()
+            .map(|(app_prefix, job_prefix, deployment_id, _)| Seed {
+                app_prefix,
+                job_prefix,
+                deployment_id,
+                hooks: vec![Some(NOW - DAY)],
+                ..Seed::new(&world)
+            });
+        let ids = seed(&world, &seeds).await;
+        let others: Vec<String> = ids
+            .into_iter()
+            .zip(&runs)
+            .filter(|(_, (.., is_own))| !is_own)
+            .map(|(id, _)| id)
+            .collect();
 
-        world.sweep(Timestamp(now), None).await.unwrap();
+        world.sweep(Timestamp(NOW), None).await.unwrap();
 
         for (what, query) in [
             (
@@ -932,4 +794,103 @@ async fn a_sweep_leaves_the_runs_of_other_apps() {
         }
         drop_storage(world).await;
     }
+}
+
+/// A run as the sweep finds it. The default ended ten days before [`NOW`],
+/// in the World's app, without a hook.
+#[derive(Clone, Debug)]
+struct Seed {
+    status: &'static str,
+    completed_at: Option<i64>,
+    app_prefix: Option<String>,
+    job_prefix: Option<String>,
+    deployment_id: &'static str,
+    /// The token retention of each of its hooks.
+    hooks: Vec<Option<i64>>,
+}
+
+impl Seed {
+    fn new(world: &Storage) -> Self {
+        Seed {
+            status: "completed",
+            completed_at: Some(NOW - 10 * DAY),
+            app_prefix: Some(world.db.scope.clone()),
+            job_prefix: Some(world.db.scope.clone()),
+            deployment_id: "postgres",
+            hooks: Vec::new(),
+        }
+    }
+}
+
+async fn run_ids(world: &Storage) -> BTreeSet<String> {
+    let ids = texts(world, "SELECT id FROM workflow.workflow_runs").await;
+    ids.into_iter().collect()
+}
+
+/// The ID of the `n`th seeded run, whose time is 30 days before [`NOW`].
+fn seed_id(n: usize) -> String {
+    format!("wrun_01JQ8Z5K3M{n:016}")
+}
+
+/// Stores the runs, each with data and an event, and returns their IDs.
+async fn seed(world: &Storage, seeds: &[Seed]) -> Vec<String> {
+    let ids: Vec<String> = (0..seeds.len()).map(seed_id).collect();
+    let mut runs = Vec::new();
+    let mut hooks = Vec::new();
+    let at = |at: i64| format!("TIMESTAMPTZ 'epoch' + {at} * INTERVAL '1 millisecond'");
+    let text = |value: &Option<String>| value.as_ref().map_or("NULL".into(), |v| format!("'{v}'"));
+    for (id, seed) in ids.iter().zip(seeds) {
+        runs.push(format!(
+            "('{id}', '{}', '{}', 'w', '9', '\\x00', {}, {}, {})",
+            seed.deployment_id,
+            seed.status,
+            text(&seed.app_prefix),
+            text(&seed.job_prefix),
+            seed.completed_at.map_or("NULL".into(), at),
+        ));
+        for (n, until) in seed.hooks.iter().enumerate() {
+            hooks.push(format!(
+                "('{id}', 'hook_{id}_{n}', 'token_{id}_{n}', '', '', '', {})",
+                until.map_or("NULL".into(), at)
+            ));
+        }
+    }
+    execute(
+        world,
+        &format!(
+            "INSERT INTO workflow.workflow_runs (id, deployment_id, status, name, spec_version, input_cbor, app_prefix, job_prefix, completed_at) VALUES {};
+             INSERT INTO workflow.workflow_events (id, type, run_id) SELECT 'evnt_' || right(id, 16), 'run_completed', id FROM workflow.workflow_runs",
+            runs.join(", ")
+        ),
+    )
+    .await;
+    if !hooks.is_empty() {
+        execute(
+            world,
+            &format!(
+                "INSERT INTO workflow.workflow_hooks (run_id, hook_id, token, owner_id, project_id, environment, token_retention_until) VALUES {}",
+                hooks.join(", ")
+            ),
+        )
+        .await;
+    }
+    ids
+}
+
+fn keep_runs(days: u64) -> Config {
+    Config {
+        metadata_retention: Some(Duration::from_millis(days * DAY as u64)),
+        ..Config::default()
+    }
+}
+
+/// Has the World's runs refuse an operation when a condition holds, and
+/// counts the refusals in the sequence `workflow.tries`.
+async fn refuse(world: &Storage, operation: &str, when: &str) {
+    let sql = format!(
+        "CREATE SEQUENCE workflow.tries;
+         CREATE FUNCTION workflow.refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval(TG_ARGV[0]); RAISE 'refused'; END $$;
+         CREATE TRIGGER refuse BEFORE {operation} ON workflow.workflow_runs FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION workflow.refuse('workflow.tries')"
+    );
+    execute(world, &sql).await;
 }
