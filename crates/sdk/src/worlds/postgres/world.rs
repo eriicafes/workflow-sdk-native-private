@@ -32,8 +32,8 @@ use super::retention::Retention;
 use super::runner::{Runner, RunnerOptions};
 use super::store::Db;
 use super::{
-    Config, analytics, events_feed, loopback, notify, queue, retention, schema, sql, store,
-    streamer,
+    Config, analytics, events_feed, loopback, notify, queries, queue, retention, schema, sql,
+    store, streamer,
 };
 use crate::Error;
 use crate::handlers::FLOW_PATH;
@@ -81,7 +81,7 @@ impl Connections {
         };
         let pool = match &config.pool {
             Some(pool) => pool.clone(),
-            None => PgPoolOptions::new()
+            None => queries::pool_options()
                 .max_connections(config.max_pool_size)
                 .connect_with(options(&config.connection_string)?)
                 .await
@@ -260,12 +260,11 @@ impl Storage {
     /// the World's own queue prefix, or `None` when the jobs can't be read.
     async fn locked_orchestrator_run_ids(&self, jobs: &Jobs) -> Option<Vec<String>> {
         use sqlx::Row;
-        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        let sql = format!(
             "SELECT payload FROM {}._private_jobs WHERE locked_at IS NOT NULL",
             schema::ident(&jobs.graphile_schema)
-        )))
-        .fetch_all(&self.db.pool)
-        .await;
+        );
+        let rows = self.db.queries.read(&sql).await;
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {

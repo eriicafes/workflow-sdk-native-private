@@ -1,8 +1,60 @@
-//! The queries with bound values the World runs on its pool.
+//! The World's pool, and the queries it runs on it.
+
+use std::cell::Cell;
+use std::time::Duration;
 
 use graphile_worker::{BoxFuture, Database, DbError, DbExecutor, DbParams, DbRow, DbTransaction};
-use sqlx::postgres::{PgArguments, PgRow};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
+use sqlx::{Connection, PgPool, Postgres, Transaction};
+
+/// How long a pooled connection may have been idle, since its last answer,
+/// for [`Queries::start_over`] to take it without a ping.
+const PING_AFTER_IDLE: Duration = Duration::from_secs(1);
+
+/// How long [`Queries::start_over`] waits for the answer of a connection it
+/// took without a ping, whose peer may have vanished without closing it: as
+/// long as the pool waits for a ping's.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    /// Set while [`Queries::start_over`] takes a connection from the pool:
+    /// whether it came without a ping.
+    static UNPINGED: Cell<bool>;
+}
+
+/// The options of the pool the World opens. A pooled connection is pinged
+/// when it is taken, which costs a round trip, except by
+/// [`Queries::start_over`], which can do without.
+pub(super) fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new()
+        .test_before_acquire(false)
+        .before_acquire(|connection, metadata| {
+            Box::pin(async move {
+                let skip = metadata.idle_for < PING_AFTER_IDLE
+                    && UNPINGED.try_with(|unpinged| unpinged.set(true)).is_ok();
+                if !skip {
+                    connection.ping().await?;
+                }
+                Ok(true)
+            })
+        })
+}
+
+/// Whether `error` says the connection was lost, by the socket or by the
+/// server or proxy that closed it.
+fn is_lost(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) => true,
+        sqlx::Error::Database(error) => error.code().is_some_and(|code| {
+            code.starts_with("08") || matches!(code.as_ref(), "57P01" | "57P02" | "57P03" | "57P05")
+        }),
+        _ => false,
+    }
+}
+
+/// The connection of a transaction, and the result of the text that began it.
+type Begun = (PoolConnection<Postgres>, Result<Vec<PgRow>, sqlx::Error>);
 
 type Query<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
 
@@ -29,6 +81,52 @@ impl Queries {
 
     pub(super) async fn begin(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
         self.pool.begin().await
+    }
+
+    /// Runs SQL text that begins a transaction, and commits it too when
+    /// `commits`, and returns its connection with its result. The connection
+    /// of a statement that failed still needs its rollback; a lost one is an
+    /// error.
+    pub(super) async fn begin_with(&self, sql: &str, commits: bool) -> Result<Begun, sqlx::Error> {
+        if commits {
+            self.run(sql).await
+        } else {
+            self.start_over(sql, ANSWER_WITHIN).await
+        }
+    }
+
+    /// Runs SQL text that only reads.
+    pub(super) async fn read(&self, sql: &str) -> Result<Vec<PgRow>, sqlx::Error> {
+        let (_connection, rows) = self.start_over(sql, ANSWER_WITHIN).await?;
+        rows
+    }
+
+    /// Runs SQL text that commits nothing: it reads, or begins a transaction,
+    /// which ends with its connection. It takes a connection used just now
+    /// without a ping, and when that one turns out to be lost, or doesn't
+    /// answer `within` this long, runs the text once more on another.
+    async fn start_over(&self, sql: &str, within: Duration) -> Result<Begun, sqlx::Error> {
+        let taken = UNPINGED.scope(Cell::new(false), async {
+            let connection = self.pool.acquire().await?;
+            Ok::<_, sqlx::Error>((connection, UNPINGED.with(Cell::get)))
+        });
+        let (mut connection, unpinged) = taken.await?;
+        if !unpinged {
+            return run_on(connection, sql).await;
+        }
+        match tokio::time::timeout(within, raw(sql).fetch_all(&mut *connection)).await {
+            Ok(Err(error)) if is_lost(&error) => {}
+            Ok(result) => return Ok((connection, result)),
+            Err(_) => {}
+        }
+        connection.close_on_drop();
+        drop(connection);
+        self.run(sql).await
+    }
+
+    /// Runs SQL text on a connection the pool pinged.
+    async fn run(&self, sql: &str) -> Result<Begun, sqlx::Error> {
+        run_on(self.pool.acquire().await?, sql).await
     }
 
     pub(super) async fn fetch_all(&self, query: Query<'_>) -> Result<Vec<PgRow>, sqlx::Error> {
@@ -102,6 +200,22 @@ impl DbExecutor for GraphileQueries {
             GraphileQueries::Transaction(tx) => tx.fetch_all(sql, params),
         }
     }
+}
+
+/// Runs SQL text on `connection`, which is closed when it is lost.
+async fn run_on(mut connection: PoolConnection<Postgres>, sql: &str) -> Result<Begun, sqlx::Error> {
+    match raw(sql).fetch_all(&mut *connection).await {
+        Err(error) if is_lost(&error) => {
+            connection.close_on_drop();
+            Err(error)
+        }
+        result => Ok((connection, result)),
+    }
+}
+
+/// SQL text without bound values.
+fn raw(sql: &str) -> sqlx::RawSql {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
 }
 
 #[cfg(test)]

@@ -102,35 +102,41 @@ impl Fail {
     }
 }
 
-/// A transaction on one connection, begun by its first statement.
-pub(super) struct Session {
-    conn: PoolConnection<Postgres>,
-    open: bool,
+/// A transaction on one connection, taken and begun by its first statement.
+pub(super) struct Session<'a> {
+    queries: &'a Queries,
+    /// The connection, once the transaction is open.
+    conn: Option<PoolConnection<Postgres>>,
 }
 
-impl Session {
-    /// A connection to begin a transaction on.
-    pub(super) async fn new(pool: &PgPool) -> Result<Self, sqlx::Error> {
-        Ok(Session {
-            conn: pool.acquire().await?,
-            open: false,
-        })
+impl<'a> Session<'a> {
+    /// A transaction to begin.
+    pub(super) fn new(queries: &'a Queries) -> Self {
+        Session {
+            queries,
+            conn: None,
+        }
     }
 
     /// Runs SQL text in the transaction, beginning it first, and returns
     /// the rows of its statements.
     pub(super) async fn run(&mut self, sql: &str) -> Result<Vec<PgRow>, sqlx::Error> {
-        let text = if self.open {
-            sql.to_owned()
-        } else {
-            self.open = true;
-            format!(
-                "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL standard_conforming_strings = on; {sql}"
-            )
-        };
-        sqlx::raw_sql(sqlx::AssertSqlSafe(text))
-            .fetch_all(&mut *self.conn)
-            .await
+        self.send(sql, false).await
+    }
+
+    /// Runs SQL text in the transaction, which ends it when `ends`.
+    async fn send(&mut self, sql: &str, ends: bool) -> Result<Vec<PgRow>, sqlx::Error> {
+        if let Some(conn) = &mut self.conn {
+            return sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+                .fetch_all(&mut **conn)
+                .await;
+        }
+        let text = format!(
+            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL standard_conforming_strings = on; {sql}"
+        );
+        let (conn, result) = self.queries.begin_with(&text, ends).await?;
+        self.conn = Some(conn);
+        result
     }
 
     /// Commits the transaction with the SQL text, which runs first.
@@ -146,8 +152,7 @@ impl Session {
         commit: bool,
     ) -> Result<Vec<PgRow>, sqlx::Error> {
         let end = if commit { "COMMIT" } else { "ROLLBACK" };
-        let result = self.run(&format!("{sql};\n{end}")).await;
-        self.open = result.is_err();
+        let result = self.send(&format!("{sql};\n{end}"), true).await;
         if result.is_err() {
             self.abort().await;
         }
@@ -156,14 +161,11 @@ impl Session {
 
     /// Ends the transaction without committing it. A connection that can't
     /// roll back is closed.
-    pub(super) async fn abort(mut self) {
-        if self.open
-            && sqlx::raw_sql("ROLLBACK")
-                .execute(&mut *self.conn)
-                .await
-                .is_err()
+    pub(super) async fn abort(self) {
+        if let Some(mut conn) = self.conn
+            && sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.is_err()
         {
-            let _ = self.conn.close().await;
+            let _ = conn.close().await;
         }
     }
 }
@@ -214,14 +216,7 @@ impl Db {
     /// commits what it asks to commit. A deadlock, a serialization failure
     /// or a unique violation answers a conflict, after a short pause.
     async fn serve_tx(&self, tx: &mut (dyn StoreTransaction + Send)) {
-        let mut session = match Session::new(&self.pool).await {
-            Ok(session) => session,
-            Err(error) => {
-                return tx.answer(StoreAnswer::Failed {
-                    error: Box::new(Fail::Db(error).into_world()),
-                });
-            }
-        };
+        let mut session = Session::new(&self.queries);
         let mut store = Store {
             db: self,
             locked: BTreeSet::new(),
@@ -305,7 +300,7 @@ impl Store<'_> {
     /// round trip.
     async fn read(
         &mut self,
-        session: &mut Session,
+        session: &mut Session<'_>,
         reads: &[RulesRead],
     ) -> Result<Vec<RulesRecord>, Fail> {
         let mut locks = Vec::new();
@@ -673,7 +668,7 @@ impl Store<'_> {
     /// text that commits it.
     async fn commit(
         &mut self,
-        session: &mut Session,
+        session: &mut Session<'_>,
         decision: &StoreCommit,
     ) -> Result<String, Fail> {
         let mut locks = Vec::new();
