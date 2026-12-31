@@ -17,6 +17,7 @@ use workflow_sdk_rs_protocol::time::Timestamp;
 use workflow_sdk_rs_protocol::world::LockHandoff;
 
 use super::codec::{self, Sql};
+use super::config::UNPINNED_DEPLOYMENT_ID;
 use super::store::Db;
 use crate::wire::cbor_x;
 
@@ -148,12 +149,10 @@ pub(super) async fn sweep(
         let before = now.0.saturating_sub(data_ms as i64);
         loop {
             let mut sql = db.sql();
-            sql.push("SELECT id FROM workflow.workflow_runs WHERE completed_at IS NOT NULL AND expired_at IS NULL AND completed_at <= ")
-                .time(before)
-                .push(" AND (app_prefix IS NULL OR app_prefix = ")
-                .text(&db.scope)
-                .push(") ORDER BY completed_at LIMIT ")
-                .int(SWEEP_BATCH);
+            sql.push("SELECT r.id FROM workflow.workflow_runs r WHERE r.completed_at IS NOT NULL AND r.expired_at IS NULL AND r.completed_at <= ")
+                .time(before);
+            push_in_scope(&mut sql, &db.scope);
+            sql.push(" ORDER BY r.completed_at LIMIT ").int(SWEEP_BATCH);
             let ids = ids(db, sql).await?;
             for run_id in &ids {
                 let call = RulesCall::RunsDeleteData(RunsDeleteDataParams {
@@ -174,17 +173,16 @@ pub(super) async fn sweep(
     }
     let mut sql = db.sql();
     sql.push("SELECT DISTINCT h.run_id FROM workflow.workflow_hooks h JOIN workflow.workflow_runs r ON r.id = h.run_id WHERE r.completed_at IS NOT NULL AND h.token_retention_until <= ")
-        .time(now.0)
-        .push(" LIMIT ")
-        .int(SWEEP_BATCH * 10);
+        .time(now.0);
+    push_in_scope(&mut sql, &db.scope);
+    sql.push(" LIMIT ").int(SWEEP_BATCH * 10);
     let mut due = ids(db, sql).await?;
     if let Some(metadata_ms) = retention.metadata_ms {
         let mut sql = db.sql();
-        sql.push("SELECT id FROM workflow.workflow_runs WHERE completed_at IS NOT NULL AND completed_at <= ")
-            .time(now.0.saturating_sub(metadata_ms as i64))
-            .push(" AND (app_prefix IS NULL OR app_prefix = ")
-            .text(&db.scope)
-            .push(") ORDER BY completed_at LIMIT ")
+        sql.push("SELECT r.id FROM workflow.workflow_runs r WHERE r.completed_at IS NOT NULL AND r.completed_at <= ")
+            .time(now.0.saturating_sub(metadata_ms as i64));
+        push_in_scope(&mut sql, &db.scope);
+        sql.push(" ORDER BY r.completed_at LIMIT ")
             .int(SWEEP_BATCH * 10);
         due.extend(ids(db, sql).await?);
     }
@@ -202,6 +200,22 @@ pub(super) async fn sweep(
         }
     }
     Ok(handoffs)
+}
+
+/// Appends the condition that the run `r` is the app's whose base job prefix
+/// is `scope`, as world-postgres's `inScope` decides it: stamped with it as
+/// its `app_prefix`, or, without that stamp, created under it as its
+/// `job_prefix`, alone or with the run's deployment ID, or without either.
+fn push_in_scope(sql: &mut Sql, scope: &str) {
+    sql.push(" AND (r.app_prefix = ")
+        .text(scope)
+        .push(" OR (r.app_prefix IS NULL AND (r.job_prefix IS NULL OR r.job_prefix = ")
+        .text(scope)
+        .push(" OR (r.deployment_id <> ")
+        .text(UNPINNED_DEPLOYMENT_ID)
+        .push(" AND r.job_prefix = ")
+        .text(scope)
+        .push(" || r.deployment_id || '_'))))");
 }
 
 /// The IDs a query reads.
