@@ -639,15 +639,9 @@ impl JsonParser<'_> {
                     Some(b'u') => {
                         let unit = self.hex4()?;
                         let c = if (0xD800..0xDC00).contains(&unit) {
-                            if self.bytes[self.at..].starts_with(b"\\u") {
-                                self.at += 2;
-                                let low = self.hex4()?;
-                                char::from_u32(
-                                    0x10000 + ((unit - 0xD800) << 10) + (low.wrapping_sub(0xDC00)),
-                                )
-                            } else {
-                                None
-                            }
+                            self.low_surrogate().and_then(|low| {
+                                char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))
+                            })
                         } else {
                             char::from_u32(unit)
                         };
@@ -661,10 +655,27 @@ impl JsonParser<'_> {
         }
     }
 
+    /// Takes the escape that follows when it is a low surrogate, and leaves
+    /// any other to be read on its own.
+    fn low_surrogate(&mut self) -> Option<u32> {
+        let start = self.at;
+        if self.bytes[start..].starts_with(b"\\u") {
+            self.at += 2;
+            if let Ok(low) = self.hex4()
+                && (0xDC00..0xE000).contains(&low)
+            {
+                return Some(low);
+            }
+            self.at = start;
+        }
+        None
+    }
+
     fn hex4(&mut self) -> Result<u32, Error> {
         let digits = self
             .bytes
             .get(self.at..self.at + 4)
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
             .and_then(|digits| std::str::from_utf8(digits).ok())
             .and_then(|digits| u32::from_str_radix(digits, 16).ok())
             .ok_or_else(|| self.error("invalid \\u escape"))?;
@@ -732,5 +743,30 @@ mod tests {
         );
         assert_eq!(parse("-1").unwrap(), Node::Undefined);
         assert!(parse("[[0]]").is_err());
+    }
+
+    /// Escapes pair up as `JSON.parse` pairs them; each lone surrogate reads
+    /// as U+FFFD, and the escape after it on its own.
+    #[test]
+    fn surrogate_escapes_pair_as_json_parse_pairs_them() {
+        for (escaped, read) in [
+            (r"\ud83d\ude00", "\u{1F600}"),
+            (r"\ud800\udc00", "\u{10000}"),
+            (r"\udbff\udfff", "\u{10FFFF}"),
+            (r"\ud800", "\u{FFFD}"),
+            (r"\udc00", "\u{FFFD}"),
+            (r"\ud800A", "\u{FFFD}A"),
+            (r"\ud800\n", "\u{FFFD}\n"),
+            (r"\ud800\u0041", "\u{FFFD}A"),
+            (r"\ud800\ue000", "\u{FFFD}\u{E000}"),
+            (r"\ud800\ud83d\ude00", "\u{FFFD}\u{1F600}"),
+            (r"\ude00\ud83d", "\u{FFFD}\u{FFFD}"),
+        ] {
+            let node = parse(&format!("[\"{escaped}\"]")).unwrap();
+            assert_eq!(node, Node::String(read.into()), "{escaped}");
+        }
+        for malformed in [r"\ud800\u00", r"\u+041", r"\ud800\u+c00"] {
+            assert!(parse(&format!("[\"{malformed}\"]")).is_err(), "{malformed}");
+        }
     }
 }

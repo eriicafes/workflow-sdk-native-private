@@ -507,6 +507,7 @@ impl Parser<'_> {
                             let hex = self
                                 .text
                                 .get(self.at..self.at + 4)
+                                .filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()))
                                 .ok_or_else(|| StateError::invalid("malformed escape"))?;
                             self.at += 4;
                             u16::from_str_radix(hex, 16)
@@ -668,6 +669,17 @@ mod tests {
         write_string(&lone, &mut out);
         assert_eq!(out, "\"\\ud800\"");
         assert_eq!(json_string_len(&lone), 8);
+    }
+
+    #[test]
+    fn escapes_hold_four_hexadecimal_digits() {
+        assert!(parse_json(r#""\u0041""#).is_ok());
+        for malformed in [r"\u+041", r"\u 41", r"\u41", r"\u004g"] {
+            assert!(
+                parse_json(&format!("\"{malformed}\"")).is_err(),
+                "{malformed}"
+            );
+        }
     }
 
     #[test]
