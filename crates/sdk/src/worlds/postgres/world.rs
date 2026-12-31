@@ -233,27 +233,7 @@ impl Storage {
     /// One pass of the retention sweep at `now`. The runs whose lock slots
     /// the sweep handed on are woken with `jobs`.
     pub(super) async fn sweep(&self, now: Timestamp, jobs: Option<&Jobs>) -> Result<(), String> {
-        let handoffs = retention::sweep(&self.db, self.retention, now).await?;
-        if let Some(jobs) = jobs {
-            for handoff in handoffs {
-                let Some(workflow_name) = &handoff.workflow_name else {
-                    continue;
-                };
-                let message = WorkflowInvokePayload {
-                    run_id: handoff.run_id.clone(),
-                    ..WorkflowInvokePayload::default()
-                };
-                let input = QueueInput {
-                    queue_name: workflow_queue_name(&jobs.own_prefix, workflow_name),
-                    message: QueuePayload::Invoke(Box::new(message)),
-                    opts: QueueOptions::default(),
-                };
-                if let Err(error) = jobs.queue(input, None).await {
-                    tracing::warn!(run_id = %handoff.run_id, error = %error.message, "[world-postgres] failed to wake a run handed a lock slot");
-                }
-            }
-        }
-        Ok(())
+        retention::sweep(&self.db, self.retention, now, jobs).await
     }
 
     /// The runs whose orchestrator message a worker is delivering now, of
@@ -684,6 +664,12 @@ impl PostgresWorld {
             .sweep(self.inner.config.clock.timestamp(), Some(&self.inner.jobs))
             .await
             .map_err(Error::new)
+    }
+
+    /// The storage.
+    #[cfg(test)]
+    pub(super) fn storage(&self) -> &Storage {
+        &self.inner.storage
     }
 
     /// The queue's jobs.

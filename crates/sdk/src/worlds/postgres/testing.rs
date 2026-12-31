@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use sqlx::Row;
+
 use crate::worlds::postgres::Config;
 use crate::worlds::postgres::config::Settings;
 use crate::worlds::postgres::world::Storage;
@@ -48,4 +50,28 @@ pub(super) async fn drop_storage(storage: Storage) {
         .execute(&storage.db.pool)
         .await;
     storage.db.pool.close().await;
+}
+
+/// Runs SQL that names the World's schema as `workflow.`.
+pub(super) async fn execute(world: &Storage, sql: &str) {
+    let mut text = world.db.sql();
+    text.push(sql);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(text.into_string()))
+        .execute(&world.db.pool)
+        .await
+        .unwrap_or_else(|error| panic!("{error}: {sql}"));
+}
+
+/// The text column a query reads, in SQL that names the World's schema as
+/// `workflow.`.
+pub(super) async fn texts(world: &Storage, sql: &str) -> Vec<String> {
+    let mut text = world.db.sql();
+    text.push(sql);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(text.into_string()))
+        .fetch_all(&world.db.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
 }

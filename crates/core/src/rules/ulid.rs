@@ -40,9 +40,9 @@ pub fn run_id_time(run_id: &str) -> Option<i64> {
     time_of(run_id.strip_prefix("wrun_").unwrap_or(run_id))
 }
 
-/// When [`validate_run_id`] starts refusing a run ID as too far in the
-/// past: its time plus 24 hours, and a millisecond. From then on no run
-/// can be created with the ID. `None` for an ID it refuses at any time.
+/// When a run ID starts being refused as too far in the past: its time
+/// plus 24 hours, and a millisecond. From then on no run can be created
+/// with the ID. `None` for an ID refused at any time.
 pub fn refused_from(run_id: &str) -> Option<Timestamp> {
     run_id_time(run_id).map(|time| Timestamp(time.saturating_add(PAST_THRESHOLD_MS + 1)))
 }
