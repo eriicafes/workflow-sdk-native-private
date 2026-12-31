@@ -5,6 +5,8 @@
 //! what they commit, in one SQLite transaction. All of it commits or none
 //! of it does, and SQLite's write lock serializes writers in any process.
 
+use std::collections::BTreeSet;
+
 use workflow_sdk_rs_core::protocol::store::{StoreAnswer, StoreRequest};
 use workflow_sdk_rs_core::rules::{self, errors};
 use workflow_sdk_rs_protocol::entities::{Hook, Run};
@@ -15,6 +17,8 @@ use workflow_sdk_rs_protocol::world::WorldError;
 
 use super::records::{Store, StoreError, StoreResult};
 use super::retention;
+use super::signals::Subject;
+use super::streamer::stream_names;
 use crate::worlds::StoreTransaction;
 
 /// The most bytes of stored events an events page holds, unless one event
@@ -54,11 +58,12 @@ impl From<WorldError> for Fail {
 
 /// Answers a session's requests in the store's transaction until its
 /// commit: each read from the database, then the commit's events and
-/// writes, which the caller commits. Returns whether the session asked for
-/// a commit.
+/// writes, which the caller commits. Adds what the commit changes to
+/// `changed`, and returns whether the session asked for a commit.
 pub(crate) fn serve(
     store: &Store<'_>,
     tx: &mut (dyn StoreTransaction + Send),
+    changed: &mut BTreeSet<Subject>,
 ) -> StoreResult<bool> {
     while let Some(request) = tx.request() {
         match request {
@@ -72,9 +77,10 @@ pub(crate) fn serve(
             StoreRequest::Commit { commit } => {
                 for event in &commit.events {
                     store.insert_event(event)?;
+                    changed.insert(Subject::Run(event.run_id.0.clone()));
                 }
                 for write in &commit.writes {
-                    apply(store, write)?;
+                    apply(store, write, changed)?;
                 }
                 return Ok(true);
             }
@@ -174,10 +180,19 @@ fn read(store: &Store<'_>, read: &RulesRead) -> StoreResult<RulesRecord> {
     Ok(record.unwrap_or(RulesRecord::None))
 }
 
-/// Applies one of a decision's writes.
-fn apply(store: &Store<'_>, write: &RulesWrite) -> StoreResult<()> {
+/// Applies one of a decision's writes, and adds what it changes that a
+/// waiter reads to `changed`: a run or its log, or a stream. The other
+/// records have no waiters.
+fn apply(
+    store: &Store<'_>,
+    write: &RulesWrite,
+    changed: &mut BTreeSet<Subject>,
+) -> StoreResult<()> {
     match write {
-        RulesWrite::PutRun { record } => store.put_run(record),
+        RulesWrite::PutRun { record } => {
+            changed.insert(Subject::Run(record.run.run_id.0.clone()));
+            store.put_run(record)
+        }
         RulesWrite::PutStep { step } => store.put_step(step),
         RulesWrite::PutWait {
             correlation_id,
@@ -203,13 +218,26 @@ fn apply(store: &Store<'_>, write: &RulesWrite) -> StoreResult<()> {
         RulesWrite::PurgeRun {
             run_id,
             purged_before,
-        } => retention::purge_run(store.db, &run_id.0, *purged_before),
+        } => {
+            let ended = retention::purge_run(store.db, &run_id.0, *purged_before)?;
+            changed.insert(Subject::Run(run_id.0.clone()));
+            changed.extend(ended.into_iter().map(Subject::Stream));
+            Ok(())
+        }
         RulesWrite::PurgeStepWrite {
             run_id,
             step_id,
             slot,
-        } => retention::purge_late_step_write(store.db, &run_id.0, &step_id.0, *slot),
-        RulesWrite::DeleteRun { run_id } => retention::delete_run(store.db, &run_id.0),
+        } => {
+            changed.insert(Subject::Run(run_id.0.clone()));
+            retention::purge_late_step_write(store.db, &run_id.0, &step_id.0, *slot)
+        }
+        RulesWrite::DeleteRun { run_id } => {
+            let streams = stream_names(store.db, &run_id.0)?;
+            changed.insert(Subject::Run(run_id.0.clone()));
+            changed.extend(streams.into_iter().map(Subject::Stream));
+            retention::delete_run(store.db, &run_id.0)
+        }
         // The Local World runs no lock ticks, so the session names none.
         RulesWrite::PutLockTick { .. } => Ok(()),
     }

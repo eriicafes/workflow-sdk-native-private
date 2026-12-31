@@ -4,6 +4,7 @@
 use super::db::{Storage, store_error};
 use super::records::{Store, StoreResult};
 use super::retention;
+use super::signals::Subject;
 use crate::worlds::StreamsCreateWriteSessionInput;
 use crate::worlds::streamer::WriterPosition;
 use base64::Engine;
@@ -73,6 +74,7 @@ impl Storage {
             }
         }
         drop(insert);
+        self.changed.insert(Subject::Stream(name.to_owned()));
         tx.commit()?;
         Ok(false)
     }
@@ -190,6 +192,14 @@ pub(super) fn stream_info(db: &Connection, name: &str) -> StoreResult<(i64, bool
         None => (0, false),
         Some((idx, eof)) => ((if eof { idx - 1 } else { idx }).max(0), eof),
     })
+}
+
+/// The names of a run's streams, in order.
+pub(super) fn stream_names(db: &Connection, run_id: &str) -> StoreResult<Vec<String>> {
+    Ok(db
+        .prepare_cached("SELECT DISTINCT name FROM stream_chunks WHERE run_id = ? ORDER BY name")?
+        .query_map([run_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
 /// The position a chunk cursor names: base64 of `{"i":N}`, or 0 for a

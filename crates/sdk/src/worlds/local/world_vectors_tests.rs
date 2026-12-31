@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use workflow_sdk_rs_protocol::world::StreamsWriteMultiInput;
 
 use crate::worlds::local::db::{Config, DATABASE_FILE_NAME, Storage};
+use crate::worlds::local::testing::{contents, differing};
 use serde::Deserialize;
 use serde_json::Value;
 use workflow_sdk_rs_protocol::time::Timestamp;
@@ -179,10 +180,17 @@ fn play(dir: &str, reference: Reference) {
         let data_dir = data_dir(&vector.name);
         for (i, entry) in vector.script.into_iter().enumerate() {
             let mut world = open(&data_dir);
+            let before = contents(&data_dir);
             let mut answer = match world.call(entry.now, entry.call) {
                 Ok(result) => serde_json::json!({ "ok": result }),
                 Err(error) => serde_json::json!({ "err": error }),
             };
+            // Each write reports all it changed, or its waiters sleep on.
+            let missed: Vec<_> = differing(&before, &contents(&data_dir))
+                .difference(&world.changed)
+                .cloned()
+                .collect();
+            assert!(missed.is_empty(), "{} [{i}]: {missed:?}", vector.name);
             // From a call world-local answers otherwise on, the run's state
             // may differ from world-sim's.
             if reference == Reference::WorldSim && diverges(&vector.name, i).is_some() {

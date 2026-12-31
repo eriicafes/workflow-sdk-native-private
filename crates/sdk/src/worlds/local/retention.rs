@@ -28,8 +28,12 @@ pub(crate) fn payload_fields(event_type: &str) -> &'static [&'static str] {
 /// payloads of its steps, events and hooks, ends its streams empty, and
 /// drops its snapshot. A run whose data was deleted before, given
 /// `purged_before`, saves no sizes unless it has saved some: its rows are
-/// scrubbed already.
-pub(crate) fn purge_run(db: &Connection, run_id: &str, purged_before: bool) -> StoreResult<()> {
+/// scrubbed already. Returns the names of the run's streams.
+pub(crate) fn purge_run(
+    db: &Connection,
+    run_id: &str,
+    purged_before: bool,
+) -> StoreResult<Vec<String>> {
     let steps: Vec<(String, String)> = db
         .prepare("SELECT step_id, doc FROM steps WHERE run_id = ?")?
         .query_map(params![run_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -102,14 +106,14 @@ pub(crate) fn purge_run(db: &Connection, run_id: &str, purged_before: bool) -> S
         "DELETE FROM stream_writers WHERE run_id = ?",
         params![run_id],
     )?;
-    for (name, tag) in streams {
+    for (name, tag) in &streams {
         db.execute(
             "INSERT INTO stream_chunks (name, idx, run_id, tag, data, eof) VALUES (?, 0, ?, ?, NULL, 1)",
             params![name, run_id, tag],
         )?;
     }
     db.execute("DELETE FROM snapshots WHERE run_id = ?", params![run_id])?;
-    Ok(())
+    Ok(streams.into_iter().map(|(name, _)| name).collect())
 }
 
 /// Deletes a run and every row of it: its run row, events, steps, waits,
