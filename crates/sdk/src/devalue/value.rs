@@ -1,5 +1,6 @@
 //! [`Value`], any value devalue holds, reduced types included.
 
+use std::cell::RefCell;
 use std::fmt;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -111,6 +112,15 @@ impl Value {
     /// Reports whether the value is undefined or null.
     pub fn is_nullish(&self) -> bool {
         matches!(self, Value::Undefined | Value::Null)
+    }
+
+    /// Reads a node as its devalue text would be read, which is written and
+    /// parsed only for a node that reads as another one.
+    fn from_whole_node(node: Node) -> Result<Value, Error> {
+        if node.reads_as_written() {
+            return Ok(Value::from_node(node));
+        }
+        node::parse(&node::write_plain(&node)).map(Value::from_node)
     }
 
     pub(crate) fn from_node(node: Node) -> Value {
@@ -335,14 +345,40 @@ impl<'de> Visitor<'de> for ValueVisitor {
         let mut first = true;
         while let Some(key) = map.next_key::<String>()? {
             if first && key == super::VALUE_TOKEN {
-                // A devalue node, handed over as its text.
-                let text: String = map.next_value()?;
-                let node = node::parse(&text).map_err(de::Error::custom)?;
-                return Ok(Value::from_node(node));
+                let Handed(node) = map.next_value()?;
+                return Value::from_whole_node(node).map_err(de::Error::custom);
             }
             first = false;
             entries.push((key, map.next_value()?));
         }
         Ok(Value::Object(entries))
+    }
+}
+
+thread_local! {
+    /// The node the devalue deserializer hands a [`Value`], since serde has
+    /// no call that carries one.
+    static HANDED: RefCell<Option<Node>> = const { RefCell::new(None) };
+}
+
+/// Hands a node to the [`Handed`] that `read` deserializes.
+pub(super) fn hand<T>(node: Node, read: impl FnOnce() -> T) -> T {
+    HANDED.with(|handed| *handed.borrow_mut() = Some(node));
+    let value = read();
+    HANDED.with(|handed| handed.borrow_mut().take());
+    value
+}
+
+/// The node [`hand`] was given.
+struct Handed(Node);
+
+impl<'de> Deserialize<'de> for Handed {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if let Some(node) = HANDED.with(|handed| handed.borrow_mut().take()) {
+            return Ok(Handed(node));
+        }
+        // Another format's map with the token as its key holds devalue text.
+        let text = String::deserialize(deserializer)?;
+        node::parse(&text).map(Handed).map_err(de::Error::custom)
     }
 }
