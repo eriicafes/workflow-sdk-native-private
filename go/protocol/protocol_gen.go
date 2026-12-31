@@ -1737,6 +1737,15 @@ type DeliveryStart struct {
 	// answers it. An in-band write whose outcome the World left unknown is
 	// sent again only until `inlineStepDeadlineMargin` before it.
 	RuntimeDeadline *Timestamp `cbor:"runtimeDeadline,omitempty"`
+	// Reports that the host can keep the run's state itself, with the
+	// Workflow SDK's own `StateContext`: the core then leaves the state
+	// records of step inputs, step outputs and hook payloads to it, in both
+	// directions, and says so with Job::StartWorkflow's and
+	// StepInvocation's `state_records`. It takes
+	// awaits_runs(DeliveryStart::awaits_runs) too: a core that waits for
+	// child runs reads the outputs of its own steps, so without it this is
+	// ignored.
+	StateRecords bool `cbor:"stateRecords,omitempty"`
 	// The host's `WORKFLOW_VM`, as its environment sets it: the engine of
 	// a run that records none. Unset or empty, such a run runs on `node`;
 	// any value other than an engine's name fails it, as the Workflow
@@ -2520,6 +2529,13 @@ type JobStartWorkflow struct {
 	Input EncodedValue `cbor:"input"`
 	// The run.
 	Run RunInfo `cbor:"run"`
+	// Reports that the host keeps the run's state for this workflow
+	// (DeliveryStart::state_records): the values it is handed are
+	// as the run's log holds them, state records included, and it
+	// writes the inputs of Command::Step as the log is to hold
+	// them, without FROZEN_TAG. Unset, the core reads and writes
+	// the records.
+	StateRecords bool `cbor:"stateRecords,omitempty"`
 }
 
 type JobStepCompleted struct {
@@ -2561,6 +2577,9 @@ type JobHookReceived struct {
 	HookID HookID `cbor:"hookId"`
 	// The payload; a webhook's is its request.
 	Payload EncodedValue `cbor:"payload"`
+	// The `hook_received` event, by which later state may refer to the
+	// payload's strings, for a host that keeps the run's state.
+	EventID *EventID `cbor:"eventId,omitempty"`
 }
 
 type JobHookConflict struct {
@@ -5023,9 +5042,10 @@ type StepInvocation struct {
 	// `step.final_scheduling_replay_ms` and `step.latency_optimizations`
 	// before the step's code runs.
 	Latency *StepTelemetry `cbor:"latency,omitempty"`
-	// The input is as the run's log holds it, state records included, for
-	// a run on a sandboxed engine, whose guest keeps the state the records
-	// refer to: the host reads them, and writes the output's own.
+	// The input is as the run's log holds it, state records included, as
+	// the host keeps the run's state: a sandboxed engine's guest does, and
+	// so does a host that sets DeliveryStart::state_records. The host
+	// reads the records, and writes the output's own.
 	StateRecords bool `cbor:"stateRecords,omitempty"`
 }
 
@@ -14584,6 +14604,9 @@ func (v *DeliveryStart) fieldCount() int {
 	if v.FrozenIdentity {
 		n++
 	}
+	if v.StateRecords {
+		n++
+	}
 	if v.AwaitsRuns {
 		n++
 	}
@@ -14653,6 +14676,10 @@ func (v *DeliveryStart) encodeFields(e *encoder) {
 	if v.FrozenIdentity {
 		e.text("frozenIdentity")
 		e.bool(bool(v.FrozenIdentity))
+	}
+	if v.StateRecords {
+		e.text("stateRecords")
+		e.bool(bool(v.StateRecords))
 	}
 	if v.AwaitsRuns {
 		e.text("awaitsRuns")
@@ -14747,6 +14774,8 @@ func (v *DeliveryStart) decodeCBOR(d *decoder) {
 			}
 		case "frozenIdentity":
 			v.FrozenIdentity = d.boolean()
+		case "stateRecords":
+			v.StateRecords = d.boolean()
 		case "awaitsRuns":
 			v.AwaitsRuns = d.boolean()
 		case "runtimeDeadline":
@@ -18079,6 +18108,9 @@ func (v *JobStartWorkflow) encodeCBOR(e *encoder) {
 
 func (v *JobStartWorkflow) fieldCount() int {
 	n := 3
+	if v.StateRecords {
+		n++
+	}
 	return n
 }
 
@@ -18089,6 +18121,10 @@ func (v *JobStartWorkflow) encodeFields(e *encoder) {
 	e.bytes(v.Input)
 	e.text("run")
 	v.Run.encodeCBOR(e)
+	if v.StateRecords {
+		e.text("stateRecords")
+		e.bool(bool(v.StateRecords))
+	}
 }
 
 func (v *JobStartWorkflow) decodeCBOR(d *decoder) {
@@ -18106,6 +18142,8 @@ func (v *JobStartWorkflow) decodeCBOR(d *decoder) {
 			v.Input = d.bytes()
 		case "run":
 			v.Run.decodeCBOR(d)
+		case "stateRecords":
+			v.StateRecords = d.boolean()
 		default:
 			d.skip()
 		}
@@ -18291,6 +18329,9 @@ func (v *JobHookReceived) encodeCBOR(e *encoder) {
 
 func (v *JobHookReceived) fieldCount() int {
 	n := 3
+	if v.EventID != nil {
+		n++
+	}
 	return n
 }
 
@@ -18301,6 +18342,10 @@ func (v *JobHookReceived) encodeFields(e *encoder) {
 	e.text(string(v.HookID))
 	e.text("payload")
 	e.bytes(v.Payload)
+	if v.EventID != nil {
+		e.text("eventId")
+		e.text(string((*v.EventID)))
+	}
 }
 
 func (v *JobHookReceived) decodeCBOR(d *decoder) {
@@ -18318,6 +18363,14 @@ func (v *JobHookReceived) decodeCBOR(d *decoder) {
 			v.HookID = HookID(d.text())
 		case "payload":
 			v.Payload = d.bytes()
+		case "eventId":
+			if d.null() {
+				v.EventID = nil
+			} else {
+				p0 := new(EventID)
+				(*p0) = EventID(d.text())
+				v.EventID = p0
+			}
 		default:
 			d.skip()
 		}

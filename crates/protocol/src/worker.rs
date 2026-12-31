@@ -215,6 +215,16 @@ pub struct DeliveryStart {
     /// when it passes it on, so the core knows it for the same object.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub frozen_identity: bool,
+    /// Reports that the host can keep the run's state itself, with the
+    /// Workflow SDK's own `StateContext`: the core then leaves the state
+    /// records of step inputs, step outputs and hook payloads to it, in both
+    /// directions, and says so with [`Job::StartWorkflow`]'s and
+    /// [`StepInvocation`]'s `state_records`. It takes
+    /// [`awaits_runs`](DeliveryStart::awaits_runs) too: a core that waits for
+    /// child runs reads the outputs of its own steps, so without it this is
+    /// ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state_records: bool,
     /// Reports that the host's workflow code waits for the runs it started
     /// itself, with the Workflow SDK's own `child-run-completion.ts`, and
     /// never sends [`Command::AwaitChildRun`]. The core then hands it the
@@ -1158,6 +1168,14 @@ pub enum Job {
         input: EncodedValue,
         /// The run.
         run: RunInfo,
+        /// Reports that the host keeps the run's state for this workflow
+        /// ([`DeliveryStart::state_records`]): the values it is handed are
+        /// as the run's log holds them, state records included, and it
+        /// writes the inputs of [`Command::Step`] as the log is to hold
+        /// them, without [`FROZEN_TAG`]. Unset, the core reads and writes
+        /// the records.
+        #[serde(default, skip_serializing_if = "is_false")]
+        state_records: bool,
     },
     /// A step returned: its `step_completed`.
     StepCompleted {
@@ -1200,6 +1218,10 @@ pub enum Job {
         hook_id: HookId,
         /// The payload; a webhook's is its request.
         payload: EncodedValue,
+        /// The `hook_received` event, by which later state may refer to the
+        /// payload's strings, for a host that keeps the run's state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<EventId>,
     },
     /// A hook could not claim its token because another run holds it.
     HookConflict {
@@ -1821,9 +1843,10 @@ pub struct StepInvocation {
     /// resumes) until [`Action::RunStarted`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub awaits_run_start: bool,
-    /// The input is as the run's log holds it, state records included, for
-    /// a run on a sandboxed engine, whose guest keeps the state the records
-    /// refer to: the host reads them, and writes the output's own.
+    /// The input is as the run's log holds it, state records included, as
+    /// the host keeps the run's state: a sandboxed engine's guest does, and
+    /// so does a host that sets [`DeliveryStart::state_records`]. The host
+    /// reads the records, and writes the output's own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub state_records: bool,
 }

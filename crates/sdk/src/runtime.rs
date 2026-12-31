@@ -425,6 +425,7 @@ impl Runtime {
             workflow_vm: None,
             quickjs: None,
             frozen_identity: true,
+            state_records: false,
             awaits_runs: false,
             // The SDK's Worlds run in processes with no end of their own.
             runtime_deadline: None,
