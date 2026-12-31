@@ -9,7 +9,7 @@
 //! left to do, or it does what is left and reports its own errors.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use graphile_worker::{
     BoxFuture, Database, DatabaseDriver, DbError, DbExecutor, DbParams, DbRow, DbTransaction,
@@ -23,6 +23,7 @@ pub(super) async fn migrate(pool: &PgPool, schema: &str) -> Result<(), String> {
     match record(pool, schema).await? {
         // The crate's migration only read, so it is already the check.
         Some(transactions) if transactions.is_empty() => return Ok(()),
+        // The error is worded as the crate's own.
         Some(transactions) => send(pool, &transactions)
             .await
             .map_err(|error| format!("Error occurred while migrate: {error}"))?,
@@ -46,7 +47,7 @@ async fn record(pool: &PgPool, schema: &str) -> Result<Option<Vec<String>>, Stri
     let result = WorkerUtils::new(Database::new(recorder), schema)
         .migrate()
         .await;
-    let recording = std::mem::take(&mut *recording.lock().unwrap());
+    let recording = std::mem::take(&mut *lock(&recording));
     if recording.refused {
         return Ok(None);
     }
@@ -89,7 +90,7 @@ struct Recording {
 
 /// Refuses `sql`, which can't be recorded.
 fn refuse(recording: &Mutex<Recording>, sql: &str) -> DbError {
-    recording.lock().unwrap().refused = true;
+    lock(recording).refused = true;
     DbError::new(format!("can't record {sql}"))
 }
 
@@ -139,7 +140,7 @@ impl DbExecutor for Recorder {
         params: DbParams,
     ) -> BoxFuture<'a, Result<Vec<DbRow>, DbError>> {
         // The database doesn't have the recorded transactions yet.
-        if !self.recording.lock().unwrap().transactions.is_empty() {
+        if !lock(&self.recording).transactions.is_empty() {
             return Box::pin(async move { Err(refuse(&self.recording, sql)) });
         }
         self.database.fetch_all(sql, params)
@@ -155,9 +156,12 @@ struct RecordedTransaction {
 impl TransactionDriver for RecordedTransaction {
     fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), DbError>> {
         Box::pin(async move {
-            let mut sql = self.sql.into_inner().unwrap();
+            let mut sql = self
+                .sql
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sql.push_str("COMMIT;\n");
-            self.recording.lock().unwrap().transactions.push(sql);
+            lock(&self.recording).transactions.push(sql);
             Ok(())
         })
     }
@@ -175,7 +179,7 @@ impl DbExecutor for RecordedTransaction {
             } else {
                 bind(sql, params.values()).ok_or_else(|| refuse(&self.recording, sql))?
             };
-            let mut recorded = self.sql.lock().unwrap();
+            let mut recorded = lock(&self.sql);
             recorded.push_str(&statement);
             // On its own line, in case the statement ends in a comment.
             recorded.push_str("\n;\n");
@@ -222,6 +226,12 @@ fn bind(sql: &str, params: &[DbValue]) -> Option<String> {
         });
     }
     quote.is_none().then_some(out)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
