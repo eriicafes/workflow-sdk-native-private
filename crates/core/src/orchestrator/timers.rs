@@ -16,6 +16,7 @@
 
 use crate::hash::HashSet;
 
+use super::events::Events;
 use super::{
     ENTITY_CONFLICT, OrchestratorDelivery, Pass, QUEUE_DELAY_UNSUPPORTED, State, USER_ERROR,
     fatal_validation, locks, retry_queue,
@@ -895,68 +896,7 @@ impl OrchestratorDelivery {
     /// order they were created: sleeps, rate limit calls whose slot is
     /// later, and lock calls that wait for a slot.
     pub(super) fn open_waits(&self) -> Vec<OpenWait> {
-        let completed: HashSet<&str> = self
-            .log
-            .events
-            .of(&[
-                EventType::WaitCompleted,
-                EventType::RateAcquired,
-                EventType::RateFailed,
-                EventType::LockAcquired,
-                EventType::LockFailed,
-            ])
-            .map(|(_, event)| event.correlation_id.as_str())
-            .collect();
-        let mut open: Vec<OpenWait> = Vec::new();
-        let created = self.log.events.of(&[
-            EventType::WaitCreated,
-            EventType::RateCreated,
-            EventType::LockCreated,
-        ]);
-        for (_, event) in created {
-            if event.correlation_id.is_empty() || completed.contains(event.correlation_id.as_str())
-            {
-                continue;
-            }
-            let (kind, resume_at, creator) = match &event.kind {
-                EventKind::WaitCreated(data) => {
-                    (WaitKind::Wait, data.resume_at, &data.creator_message_id)
-                }
-                EventKind::RateCreated(data) => match data.acquire_at {
-                    Some(at) => (WaitKind::Rate, at, &data.creator_message_id),
-                    None => continue,
-                },
-                EventKind::LockCreated(data) => (
-                    WaitKind::Lock,
-                    data.retry_at.unwrap_or(UNTIMED),
-                    &data.creator_message_id,
-                ),
-                _ => continue,
-            };
-            let wait = OpenWait {
-                id: event.correlation_id.clone(),
-                resume_at,
-                kind,
-                slot: event.event_id.slot(),
-                creator: creator.clone(),
-            };
-            match open.iter().position(|known| known.id == wait.id) {
-                // A rate limit call the World reserved again after a late
-                // wake waits for its newest slot; a repeated creation of
-                // anything else keeps the first.
-                Some(at) if kind == WaitKind::Rate => open[at] = wait,
-                Some(_) => {}
-                None => open.push(wait),
-            }
-        }
-        for wait in &self.checkpoint.restored_waits {
-            if !completed.contains(wait.id.as_str())
-                && !open.iter().any(|known| known.id == wait.id)
-            {
-                open.push(wait.clone());
-            }
-        }
-        open
+        open_waits(&self.log.events, &self.checkpoint.restored_waits)
     }
 
     /// How long before its wait is due a timer the queue coalesced into the
@@ -1118,9 +1058,79 @@ fn hop_deadline(
     Timestamp(hop_at)
 }
 
+/// Returns the waits of [`OrchestratorDelivery::open_waits`]: those `events`
+/// hold open, then those of `restored` they don't hold.
+fn open_waits(events: &Events, restored: &[OpenWait]) -> Vec<OpenWait> {
+    let completed: HashSet<&str> = events
+        .of(&[
+            EventType::WaitCompleted,
+            EventType::RateAcquired,
+            EventType::RateFailed,
+            EventType::LockAcquired,
+            EventType::LockFailed,
+        ])
+        .map(|(_, event)| event.correlation_id.as_str())
+        .collect();
+    let mut open: Vec<OpenWait> = Vec::new();
+    // The IDs of the waits in `open`.
+    let mut seen: HashSet<&str> = HashSet::default();
+    let created = events.of(&[
+        EventType::WaitCreated,
+        EventType::RateCreated,
+        EventType::LockCreated,
+    ]);
+    for (_, event) in created {
+        let id = event.correlation_id.as_str();
+        if id.is_empty() || completed.contains(id) {
+            continue;
+        }
+        let (kind, resume_at, creator) = match &event.kind {
+            EventKind::WaitCreated(data) => {
+                (WaitKind::Wait, data.resume_at, &data.creator_message_id)
+            }
+            EventKind::RateCreated(data) => match data.acquire_at {
+                Some(at) => (WaitKind::Rate, at, &data.creator_message_id),
+                None => continue,
+            },
+            EventKind::LockCreated(data) => (
+                WaitKind::Lock,
+                data.retry_at.unwrap_or(UNTIMED),
+                &data.creator_message_id,
+            ),
+            _ => continue,
+        };
+        let wait = OpenWait {
+            id: id.to_owned(),
+            resume_at,
+            kind,
+            slot: event.event_id.slot(),
+            creator: creator.clone(),
+        };
+        if seen.insert(id) {
+            open.push(wait);
+        } else if kind == WaitKind::Rate
+            && let Some(known) = open.iter_mut().find(|known| known.id == id)
+        {
+            // A rate limit call the World reserved again after a late wake
+            // waits for its newest slot; a repeated creation of anything
+            // else keeps the first.
+            *known = wait;
+        }
+    }
+    for wait in restored {
+        let id = wait.id.as_str();
+        if !completed.contains(id) && seen.insert(id) {
+            open.push(wait.clone());
+        }
+    }
+    open
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::event::Event;
+    use serde_json::json;
 
     #[test]
     fn hops_are_anchored_on_the_deadline() {
@@ -1151,5 +1161,208 @@ mod tests {
             hop_deadline(Timestamp(1000), Timestamp(950), Some(Timestamp(950)), max),
             Timestamp(1000)
         );
+    }
+
+    /// A rate limit call reserved again takes its newest slot in its first
+    /// place; a sleep or lock call created again keeps its first creation.
+    #[test]
+    fn only_a_rate_call_takes_its_newest_creation() {
+        let open = open_in(
+            vec![
+                event(1, "rate_created", "rate", Some(10)),
+                event(2, "wait_created", "wait", Some(20)),
+                event(3, "lock_created", "lock", None),
+                event(4, "rate_created", "rate", Some(40)),
+                event(5, "wait_created", "wait", Some(50)),
+                event(6, "lock_created", "lock", Some(60)),
+                event(7, "rate_created", "rate", None),
+                event(8, "wait_created", "", Some(80)),
+            ],
+            &[
+                restored("late", 1),
+                restored("wait", 2),
+                restored("late", 3),
+            ],
+        );
+        let open: Vec<_> = open
+            .iter()
+            .map(|(id, at, _, slot, _)| (id.as_str(), at.0, *slot))
+            .collect();
+        assert_eq!(
+            open,
+            [
+                ("rate", 40, Some(4)),
+                ("wait", 20, Some(2)),
+                ("lock", UNTIMED.0, Some(3)),
+                ("late", 1, None),
+            ]
+        );
+    }
+
+    /// Whatever the log and a restored workflow hold, the open waits and
+    /// their order are those of looking each up among the ones before it.
+    #[test]
+    fn open_waits_are_those_found_one_by_one() {
+        const KINDS: [&str; 8] = [
+            "wait_created",
+            "rate_created",
+            "lock_created",
+            "wait_completed",
+            "rate_acquired",
+            "rate_failed",
+            "lock_acquired",
+            "lock_failed",
+        ];
+        let mut seed = 7u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let mut found = 0;
+        for _ in 0..2000 {
+            let ids = 1 + random(30);
+            // An ID names calls of any kind, so kinds also collide.
+            let id = |random: &mut dyn FnMut(usize) -> usize| match random(12) {
+                0 => String::new(),
+                _ => format!("call_{}", random(ids)),
+            };
+            let events = (1..=random(50))
+                .map(|slot| {
+                    let kind = match random(5) {
+                        0 => KINDS[3 + random(5)],
+                        _ => KINDS[random(3)],
+                    };
+                    let at = (random(4) > 0).then(|| random(1000));
+                    event(slot, kind, &id(&mut random), at)
+                })
+                .collect();
+            let restored: Vec<OpenWait> = (0..random(12))
+                .map(|at| restored(&id(&mut random), at as i64))
+                .collect();
+            found += open_in(events, &restored).len();
+        }
+        assert!(found > 5000);
+    }
+
+    /// The open waits, found by looking each one up among those before it.
+    fn open_waits_one_by_one(events: &[Event], restored: &[OpenWait]) -> Vec<OpenWait> {
+        let completed = |id: &str| {
+            events.iter().any(|event| {
+                event.correlation_id == id
+                    && matches!(
+                        event.kind.event_type(),
+                        EventType::WaitCompleted
+                            | EventType::RateAcquired
+                            | EventType::RateFailed
+                            | EventType::LockAcquired
+                            | EventType::LockFailed
+                    )
+            })
+        };
+        let mut open: Vec<OpenWait> = Vec::new();
+        for event in events {
+            if event.correlation_id.is_empty() || completed(&event.correlation_id) {
+                continue;
+            }
+            let (kind, resume_at, creator) = match &event.kind {
+                EventKind::WaitCreated(data) => {
+                    (WaitKind::Wait, data.resume_at, &data.creator_message_id)
+                }
+                EventKind::RateCreated(data) => match data.acquire_at {
+                    Some(at) => (WaitKind::Rate, at, &data.creator_message_id),
+                    None => continue,
+                },
+                EventKind::LockCreated(data) => (
+                    WaitKind::Lock,
+                    data.retry_at.unwrap_or(UNTIMED),
+                    &data.creator_message_id,
+                ),
+                _ => continue,
+            };
+            let wait = OpenWait {
+                id: event.correlation_id.clone(),
+                resume_at,
+                kind,
+                slot: event.event_id.slot(),
+                creator: creator.clone(),
+            };
+            match open.iter().position(|known| known.id == wait.id) {
+                Some(at) if kind == WaitKind::Rate => open[at] = wait,
+                Some(_) => {}
+                None => open.push(wait),
+            }
+        }
+        for wait in restored {
+            if !completed(&wait.id) && !open.iter().any(|known| known.id == wait.id) {
+                open.push(wait.clone());
+            }
+        }
+        open
+    }
+
+    fn event(slot: usize, kind: &str, id: &str, at: Option<usize>) -> Event {
+        let creator = format!("msg_{slot}");
+        let data = match kind {
+            "wait_created" => json!({ "resumeAt": at.unwrap_or(0), "creatorMessageId": creator }),
+            "rate_created" => json!({
+                "key": "key", "limit": 1, "periodMs": 1000, "expiresAt": 1000,
+                "acquireAt": at, "creatorMessageId": creator,
+            }),
+            "lock_created" => json!({
+                "key": "key", "concurrency": 1, "leaseTtlMs": 1000,
+                "retryAt": at, "creatorMessageId": creator,
+            }),
+            "lock_failed" => json!({ "reason": "released" }),
+            _ => json!({}),
+        };
+        let event = json!({
+            "runId": "wrun_01J",
+            "eventId": format!("evnt_{slot:026}"),
+            "eventType": kind,
+            "correlationId": id,
+            "createdAt": slot,
+            "specVersion": 9,
+            "eventData": data,
+        });
+        serde_json::from_value(event).unwrap()
+    }
+
+    type Fields = (String, Timestamp, u8, Option<u64>, String);
+
+    fn fields(waits: Vec<OpenWait>) -> Vec<Fields> {
+        waits
+            .into_iter()
+            .map(|wait| {
+                (
+                    wait.id,
+                    wait.resume_at,
+                    wait.kind as u8,
+                    wait.slot,
+                    wait.creator,
+                )
+            })
+            .collect()
+    }
+
+    fn open_in(events: Vec<Event>, restored: &[OpenWait]) -> Vec<Fields> {
+        let mut log = Events::default();
+        for event in events {
+            log.push(event);
+        }
+        let open = fields(open_waits(&log, restored));
+        assert_eq!(open, fields(open_waits_one_by_one(&log, restored)));
+        open
+    }
+
+    fn restored(id: &str, at: i64) -> OpenWait {
+        OpenWait {
+            id: id.to_owned(),
+            resume_at: Timestamp(at),
+            kind: WaitKind::Wait,
+            slot: None,
+            creator: String::new(),
+        }
     }
 }
