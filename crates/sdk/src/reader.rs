@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use workflow_sdk_rs_core::envelope::{self, RunKeys};
@@ -21,7 +22,7 @@ use crate::argument_streams::Pipe;
 use crate::client::{Client, Run, world_failure};
 use crate::devalue::{Uint8Array, Value};
 use crate::telemetry::{SpanValue, stream_span};
-use crate::worlds::World;
+use crate::worlds::{OpenRead, World};
 use crate::writer::{Marker, StreamWriter, open_writer, reduced, step_scope, user_stream_name};
 use crate::{Error, executor};
 
@@ -79,8 +80,9 @@ pub(crate) fn index_of_cursor(cursor: &str) -> Option<i64> {
 #[cfg(feature = "handlers")]
 const INDEX_CURSOR: &str = "index:";
 
-/// Reads a stream's chunks a page at a time, from a start index, with the
-/// World's cursor once it gives one: what every stream read shares.
+/// Reads a stream's chunks a page at a time, from a start index: over the
+/// World's own open read when it has one, and otherwise with its cursor once
+/// it gives one. It is what every stream read shares.
 pub(crate) struct Pager {
     world: Arc<dyn World>,
     run_id: RunId,
@@ -88,6 +90,8 @@ pub(crate) struct Pager {
     cursor: Option<String>,
     next: i64,
     ended: bool,
+    /// The World's open read, kept for the pager's life.
+    open: Option<OpenRead>,
 }
 
 impl Pager {
@@ -98,6 +102,7 @@ impl Pager {
         name: String,
         start_index: i64,
     ) -> Self {
+        let open = world.streams().open_read(&run_id, &name, start_index);
         Pager {
             world,
             run_id,
@@ -105,6 +110,7 @@ impl Pager {
             cursor: None,
             next: start_index,
             ended: false,
+            open,
         }
     }
 
@@ -119,6 +125,17 @@ impl Pager {
         &mut self,
         wait: Duration,
     ) -> Result<Vec<StreamChunk>, WorldError> {
+        if let Some(open) = &mut self.open {
+            // A wait that passes leaves the read open for the next page.
+            return match tokio::time::timeout(wait, open.next()).await {
+                Ok(Some(chunks)) => chunks,
+                Ok(None) => {
+                    self.ended = true;
+                    Ok(Vec::new())
+                }
+                Err(_) => Ok(Vec::new()),
+            };
+        }
         let input = StreamsGetChunksInput {
             run_id: self.run_id.clone(),
             name: self.name.clone(),
@@ -664,15 +681,15 @@ impl<T: DeserializeOwned> ReaderState<T> {
         if let Some(keys) = &stream.keys {
             return Ok(keys.clone());
         }
-        let pager = &stream.pager;
+        // The pager isn't Sync, so no borrow of it is held over the lookup.
+        let (world, run_id) = (stream.pager.world.clone(), stream.pager.run_id.clone());
         let started = SystemTime::now();
-        let looked_up =
-            lookup_keys(&pager.world, &pager.run_id, stream.deployment_id.as_deref()).await;
+        let looked_up = lookup_keys(&world, &run_id, stream.deployment_id.as_deref()).await;
         stream_span(
             "workflow.stream.read.resolve_key",
             started,
-            &pager.run_id.0,
-            &pager.name,
+            &run_id.0,
+            &stream.pager.name,
             &[(
                 "workflow.stream.read.key_succeeded",
                 SpanValue::Bool(looked_up.is_ok()),

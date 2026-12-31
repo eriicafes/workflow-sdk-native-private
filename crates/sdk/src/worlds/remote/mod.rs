@@ -48,6 +48,8 @@ mod handler;
 #[cfg(feature = "server")]
 mod serve;
 #[cfg(feature = "remote")]
+mod stream_reader;
+#[cfg(feature = "remote")]
 mod stream_writer;
 #[cfg(feature = "remote")]
 mod world;

@@ -129,6 +129,8 @@ pub use self::storage::{
     Events, Hooks, Runs, RunsWaitForTerminalStatusInput, Steps, Storage, get_runs_each,
 };
 pub use self::store::{Store, StoreTransaction};
+#[doc(hidden)]
+pub use self::streamer::OpenRead;
 pub(crate) use self::streamer::STREAM_UNWRITABLE;
 #[cfg(test)]
 pub(crate) use self::streamer::SocketStatus;

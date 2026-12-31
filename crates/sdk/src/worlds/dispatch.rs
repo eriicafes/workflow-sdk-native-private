@@ -229,6 +229,7 @@ pub(crate) async fn client_call(
 /// The optional members keep their defaults unless named, in this order,
 /// each with an inherent method of the member's signature that serves it:
 /// `write_session` (a plain function, `Streams::create_write_session`),
+/// `open_read` (a plain function, `Streams::open_read`),
 /// `get_many` (`Runs::get_many`), `wait_for_terminal_status`
 /// (`Runs::wait_for_terminal_status`), `cancel_many` (`Runs::cancel_many`)
 /// and `subscribe` (`Events::subscribe`), such as
@@ -250,6 +251,7 @@ macro_rules! serve_namespaces {
     (
         $world:ty
         $(, write_session = $write_session:ident)?
+        $(, open_read = $open_read:ident)?
         $(, get_many = $get_many:ident $(if $get_many_listed:ident)?)?
         $(, wait_for_terminal_status = $wait_for_terminal_status:ident)?
         $(, cancel_many = $cancel_many:ident $(if $cancel_many_listed:ident)?)?
@@ -665,6 +667,16 @@ macro_rules! serve_namespaces {
                     >,
                 > {
                     Box::pin(std::future::ready(Ok(self.$write_session(input))))
+                }
+            )?
+            $(
+                fn open_read(
+                    &self,
+                    run_id: &workflow_sdk_rs_core::protocol::ids::RunId,
+                    name: &str,
+                    start_index: i64,
+                ) -> Option<crate::worlds::OpenRead> {
+                    Some(self.$open_read(run_id, name, start_index))
                 }
             )?
         }

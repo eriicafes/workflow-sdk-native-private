@@ -14,6 +14,7 @@ use workflow_sdk_rs_core::protocol::client::{
     StreamsGetChunksInput,
 };
 use workflow_sdk_rs_core::protocol::entities::{Hook, Run};
+use workflow_sdk_rs_core::protocol::ids::RunId;
 use workflow_sdk_rs_core::protocol::payload::Payload;
 use workflow_sdk_rs_core::protocol::queue::QueueResult;
 use workflow_sdk_rs_core::protocol::world::{
@@ -29,7 +30,9 @@ use crate::wire::{
     to_wire,
 };
 use crate::worlds::urls::configured_public_url;
-use crate::worlds::{BoxFuture, Queue, World, WorldCapabilities, unsupported, world_error};
+use crate::worlds::{
+    BoxFuture, OpenRead, Queue, World, WorldCapabilities, unsupported, world_error,
+};
 
 /// The app a [`RemoteWorld`] runs in.
 #[derive(Clone, Debug, Default)]
@@ -439,6 +442,11 @@ impl RemoteWorld {
         self.inner.spec.features.clone()
     }
 
+    /// Reads a stream over one response of the stream read route.
+    fn open_read(&self, run_id: &RunId, name: &str, start_index: i64) -> OpenRead {
+        super::stream_reader::read_stream(self.inner.client.clone(), run_id, name, start_index)
+    }
+
     /// Returns a writer that sends a stream's writes over the server's
     /// stream socket, writing through the RPC while the socket opens and
     /// when it is declined or fails, and that settles the writes whose
@@ -614,6 +622,7 @@ fn resolve_name(resolve: ResolveData) -> String {
 crate::worlds::serve_namespaces!(
     RemoteWorld,
     write_session = write_session,
+    open_read = open_read,
     get_many = get_runs if listed,
     wait_for_terminal_status = wait_run,
     cancel_many = cancel_runs if listed,
@@ -651,9 +660,11 @@ impl StreamRead {
         }
     }
 
-    /// Reads bytes of the body. An error frame fails with its error.
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), WorldError> {
+    /// Reads bytes of the body, and returns how many frames they complete.
+    /// An error frame fails with its error.
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<usize, WorldError> {
         let frames = self.reader.push(bytes).map_err(transport)?;
+        let count = frames.len();
         for frame in frames {
             match frame.kind() {
                 "chunks" => {
@@ -676,7 +687,7 @@ impl StreamRead {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(count)
     }
 }
 

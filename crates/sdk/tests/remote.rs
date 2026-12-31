@@ -773,6 +773,89 @@ async fn a_read_that_waits_keeps_to_its_limit() {
     }
 }
 
+/// A reader, which holds one response, reads what pages of `getChunks` do,
+/// from every kind of start index, and what a reader on the World itself
+/// reads.
+#[tokio::test]
+async fn readers_read_what_pages_do() {
+    let local = LocalWorld::open_temp(Idle);
+    let base = serve(local.clone(), Some(TOKEN)).await;
+    let world = connect(&base, Some(TOKEN.into())).await.unwrap();
+    let run = create_run(&base, "streams").await;
+    let run_id = RunId(run.clone());
+    for (namespace, count) in [("empty", 0), ("one", 1), ("page", 100), ("many", 1234)] {
+        let run = &run;
+        let open = |world: Arc<dyn World>, start: i64| {
+            workflow::with_world(world, async move {
+                let run = workflow::get_run::<Value>(run).unwrap();
+                let options = workflow::stream::ReadOptions::new()
+                    .namespace(namespace)
+                    .start_index(start);
+                run.get_readable::<String>(options).unwrap()
+            })
+        };
+        let name = open(Arc::new(local.clone()), 0).await.name().to_owned();
+        let texts: Vec<String> = (0..count)
+            .map(|at| {
+                format!(
+                    "{at}{}",
+                    "\u{e9}".repeat(if at % 500 == 7 { 300_000 } else { at % 9 })
+                )
+            })
+            .collect();
+        for texts in texts.chunks(1000) {
+            let chunks = texts.iter().map(|text| {
+                let payload =
+                    [b"devl", serde_json::to_string(&[text]).unwrap().as_bytes()].concat();
+                [&(payload.len() as u32).to_be_bytes()[..], &payload].concat()
+            });
+            let write = StreamsWriteMultiInput {
+                run_id: run_id.clone(),
+                name: name.clone(),
+                chunks: chunks.map(Payload::from).collect(),
+            };
+            local.streams().write_multi(write).await.unwrap();
+        }
+        let close = StreamsCloseInput {
+            run_id: run_id.clone(),
+            name: name.clone(),
+        };
+        local.streams().close(close).await.unwrap();
+        for start in [0, 1, 99, 100, 1233, 1234, 5000, -1, -3, -101, -5000] {
+            let mut pages = Vec::new();
+            let mut cursor = None;
+            loop {
+                let input = StreamsGetChunksInput {
+                    run_id: run_id.clone(),
+                    name: name.clone(),
+                    start_index: cursor.is_none().then_some(start),
+                    cursor,
+                    limit: None,
+                    wait: Some(Millis(5000)),
+                };
+                let page = world.streams().get_chunks(input).await.unwrap();
+                pages.extend(page.data.iter().map(|chunk| chunk.index));
+                cursor = page.cursor;
+                if page.done && !page.has_more {
+                    break;
+                }
+            }
+            for world in [
+                Arc::new(world.clone()) as Arc<dyn World>,
+                Arc::new(local.clone()),
+            ] {
+                let mut reader = open(world, start).await;
+                let mut read = Vec::new();
+                while let Some(chunk) = reader.next_chunk().await.unwrap() {
+                    assert_eq!(chunk.value, texts[chunk.index as usize]);
+                    read.push(chunk.index);
+                }
+                assert_eq!(read, pages, "{namespace} from {start}");
+            }
+        }
+    }
+}
+
 /// The Local World has no batches: the server writes an in-band batch's
 /// events one at a time, each one of the run's in-band events.
 #[tokio::test]
