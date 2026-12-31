@@ -49,6 +49,10 @@ impl Default for ServeOptions {
 ///     .nest("/v1/workflow", workflow::worlds::remote::serve(world, options));
 /// ```
 ///
+/// Set `TCP_NODELAY` on the sockets the app accepts, such as with axum's
+/// `ListenerExt::tap_io`, or the chunks of a live stream and the events of a
+/// run's feed can each wait for the client to acknowledge the one before.
+///
 /// They execute no deliveries. They can read and change every run, so by
 /// default they serve only requests that carry the token
 /// `WORKFLOW_REMOTE_TOKEN` holds, and none when that is unset.

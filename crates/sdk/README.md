@@ -1233,6 +1233,7 @@ run in another app executes its deliveries with a `RemoteExecutor`, which
 posts each one to that app's flow route:
 
 ```rust
+use axum::serve::ListenerExt;
 use workflow::worlds::local::{Config, LocalWorld};
 use workflow::worlds::remote::{self, RemoteExecutor, ServeOptions};
 
@@ -1246,8 +1247,17 @@ let options = ServeOptions {
     ..ServeOptions::default()
 };
 let app = axum::Router::new().nest("/v1/workflow", remote::serve(world, options));
-axum::serve(tokio::net::TcpListener::bind("0.0.0.0:8080").await?, app).await?;
+let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+let listener = listener.tap_io(|socket| {
+    let _ = socket.set_nodelay(true);
+});
+axum::serve(listener, app).await?;
 ```
+
+Set `TCP_NODELAY` on the sockets, as Node.js's HTTP server does. Without it a
+chunk of a live stream, or an event a run waits for, can be held until the
+client acknowledges the one before it, which adds up to about 40 ms or a round
+trip.
 
 The flow route can also be a closure of the deployment a delivery is
 addressed to, such as `|deployment: &str| Ok(format!("https://{deployment}.app.example.com/.well-known/workflow/v1/flow"))`,

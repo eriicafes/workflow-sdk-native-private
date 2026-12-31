@@ -10,6 +10,7 @@
 //!     cargo run -p workflow-sdk-rs --example remote_server --features server,remote,local
 //! ```
 
+use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 use workflow::worlds::local::LocalWorld;
 use workflow::worlds::remote::{self, RemoteExecutor, ServeOptions};
@@ -28,6 +29,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = axum::Router::new().nest("/v1/workflow", remote::serve(world, options));
     let listener = TcpListener::bind(address).await?;
     println!("http://{}/v1/workflow", listener.local_addr()?);
+    // As Node.js's server does, so that small frames go out at once.
+    let listener = listener.tap_io(|socket| {
+        let _ = socket.set_nodelay(true);
+    });
     axum::serve(listener, app).await?;
     Ok(())
 }

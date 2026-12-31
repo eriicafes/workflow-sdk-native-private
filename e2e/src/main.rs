@@ -31,6 +31,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::response::Response;
 use axum::routing::{any, get};
+use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::OnceCell;
@@ -107,6 +108,10 @@ async fn serve(listener: TcpListener, base_url: &str, routes: Router) -> Result<
     println!("{base_url}{PREFIX}");
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    // As Node.js's server does, so that small frames go out at once.
+    let listener = listener.tap_io(|socket| {
+        let _ = socket.set_nodelay(true);
+    });
     // Readers of live streams hold their connections open, so stopping
     // doesn't wait for them.
     tokio::select! {
