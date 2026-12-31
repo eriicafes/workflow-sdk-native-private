@@ -1279,8 +1279,8 @@ impl StepDelivery {
 
     /// Writes the step's output with the context its input was read with.
     /// An output whose input was read without a context writes no records,
-    /// and loses the SDK's frozen marks all the same.
-    /// A host that keeps the run's state wrote the output's records itself.
+    /// and loses the SDK's frozen marks all the same. A host that keeps the
+    /// run's state wrote the output's records itself.
     fn write_output(&mut self, output: EncodedValue) -> EncodedValue {
         if self.start.host_keeps_state() {
             return output;

@@ -308,15 +308,15 @@ blocks again, then applies the next job. That way concurrent awaits (`all`,
 `race`, select) resolve in the order the log recorded, in every language.
 
 The SDK holds one workflow per delivery. A replay whose first job is
-`StartWorkflow{at, input, run, stateRecords}` discards the workflow the SDK holds, if any,
-and calls the workflow function from its start: the replay of the run from
-its log, with every job the log holds after it. The first replay of a
-delivery starts that way. Any other replay holds only the jobs the log
+`StartWorkflow{at, input, run, stateRecords}` discards the workflow the SDK
+holds, if any, and calls the workflow function from its start: the replay of
+the run from its log, with every job the log holds after it. The first replay
+of a delivery starts that way. Any other replay holds only the jobs the log
 gained since the last one, and the SDK applies them to the workflow it holds,
-which carries on where it suspended: its earlier commands are not sent
-again. A workflow that returns `Suspended` stays with the SDK, parked, until
-the next replay or the delivery's end, which discards it. `StartWorkflow` is
-never anything but the first job.
+which carries on where it suspended: its earlier commands are not sent again. A
+workflow that returns `Suspended` stays with the SDK, parked, until the next
+replay or the delivery's end, which discards it. `StartWorkflow` is never
+anything but the first job.
 
 `StartWorkflow`'s `run` is what workflow and step code read of their run:
 its ID, workflow name, start time, root run and deployment, and, as the
@@ -1154,20 +1154,19 @@ delivery.
 ### State references
 
 Step inputs and outputs may hold state records (see
-[data-model.md](data-model.md), State references), which the core writes
-and reads; an SDK sees one only when its host keeps the run's state (below).
-Replay registers the run's input and the
-hook payloads it hands over as sources, and reads each step output it hands
-over with its state context, handing over the value the records stand for.
-A new step's input is written with the context and marked `stateRefs: 1`,
-and a step's output is written with the context its input was read with:
-the values an SDK wraps in devalue's `Frozen` type (`FROZEN_TAG`) are
-written as state, without the type, and everything else as it is. With
-`DeliveryStart.frozenIdentity`, each object of a value the core rebuilds
-from state is handed over as `["Frozen", index, token]`, and the SDK wraps
-the object with that token when it passes it on, so the core knows it for
-the same object. An inline step's input is read with the replay's context,
-and its output written against it in a layer of its own.
+[data-model.md](data-model.md), State references), which the core writes and
+reads; an SDK sees one only when its host keeps the run's state (below). Replay
+registers the run's input and the hook payloads it hands over as sources, and
+reads each step output it hands over with its state context, handing over the
+value the records stand for. A new step's input is written with the context and
+marked `stateRefs: 1`, and a step's output is written with the context its
+input was read with: the values an SDK wraps in devalue's `Frozen` type
+(`FROZEN_TAG`) are written as state, without the type, and everything else as
+it is. With `DeliveryStart.frozenIdentity`, each object of a value the core
+rebuilds from state is handed over as `["Frozen", index, token]`, and the SDK
+wraps the object with that token when it passes it on, so the core knows it for
+the same object. An inline step's input is read with the replay's context, and
+its output written against it in a layer of its own.
 
 Handing over whole values costs time in the size of the state for every step
 that takes or returns it. A host that has the Workflow SDK's own state

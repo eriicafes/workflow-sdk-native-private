@@ -154,54 +154,6 @@ fn a_host_that_awaits_no_runs_keeps_no_state() {
     }
 }
 
-fn vector_text(name: &str) -> String {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/vectors/delivery");
-    fs::read_to_string(format!("{dir}/{name}.json")).unwrap()
-}
-
-/// How many steps and hook payloads a script hands over.
-#[derive(Default)]
-struct Told {
-    steps: usize,
-    hooks: usize,
-}
-
-/// Has each turn of a script say that the host keeps the run's state.
-fn tell_of_state(script: &mut serde_json::Value) -> Told {
-    let mut told = Told::default();
-    let mut received = Vec::new();
-    for entry in script.as_array_mut().unwrap() {
-        if let Some(events) = entry.pointer("/feed/answers/0/result/ok/events/data") {
-            // A resume recorded twice is handed over once.
-            let mut resumes = Vec::new();
-            for event in events.as_array().unwrap() {
-                if event["eventType"] == "hook_received" && !resumes.contains(&event["resumeId"]) {
-                    resumes.push(event["resumeId"].clone());
-                    received.push(event["eventId"].clone());
-                }
-            }
-        }
-        let Some(actions) = entry.pointer_mut("/turn/actions") else {
-            continue;
-        };
-        for action in actions.as_array_mut().unwrap() {
-            if action["type"] == "startStep" {
-                action["stateRecords"] = true.into();
-                told.steps += 1;
-            }
-            for job in action["jobs"].as_array_mut().into_iter().flatten() {
-                if job["type"] == "startWorkflow" {
-                    job["stateRecords"] = true.into();
-                } else if job["type"] == "hookReceived" {
-                    job["eventId"] = received[told.hooks].clone();
-                    told.hooks += 1;
-                }
-            }
-        }
-    }
-    told
-}
-
 /// The benchmarks' deliveries play as the vectors do.
 #[test]
 fn bench_vectors() {
@@ -280,6 +232,54 @@ fn replay_only(command: &Command) -> Option<Command> {
         input_error: None,
         replay_only: true,
     })
+}
+
+fn vector_text(name: &str) -> String {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/vectors/delivery");
+    fs::read_to_string(format!("{dir}/{name}.json")).unwrap()
+}
+
+/// How many steps and hook payloads a script hands over.
+#[derive(Default)]
+struct Told {
+    steps: usize,
+    hooks: usize,
+}
+
+/// Has each turn of a script say that the host keeps the run's state.
+fn tell_of_state(script: &mut serde_json::Value) -> Told {
+    let mut told = Told::default();
+    let mut received = Vec::new();
+    for entry in script.as_array_mut().unwrap() {
+        if let Some(events) = entry.pointer("/feed/answers/0/result/ok/events/data") {
+            // A resume recorded twice is handed over once.
+            let mut resumes = Vec::new();
+            for event in events.as_array().unwrap() {
+                if event["eventType"] == "hook_received" && !resumes.contains(&event["resumeId"]) {
+                    resumes.push(event["resumeId"].clone());
+                    received.push(event["eventId"].clone());
+                }
+            }
+        }
+        let Some(actions) = entry.pointer_mut("/turn/actions") else {
+            continue;
+        };
+        for action in actions.as_array_mut().unwrap() {
+            if action["type"] == "startStep" {
+                action["stateRecords"] = true.into();
+                told.steps += 1;
+            }
+            for job in action["jobs"].as_array_mut().into_iter().flatten() {
+                if job["type"] == "startWorkflow" {
+                    job["stateRecords"] = true.into();
+                } else if job["type"] == "hookReceived" {
+                    job["eventId"] = received[told.hooks].clone();
+                    told.hooks += 1;
+                }
+            }
+        }
+    }
+    told
 }
 
 fn play(vector: &Vector) {

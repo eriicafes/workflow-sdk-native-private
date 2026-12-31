@@ -185,15 +185,16 @@ log lacks fails the step for good with a `FatalError` (`Cannot read the
 frozen state in this step's input: ...`) whose cause is the SDK's
 `WorkflowStateMissingError`; any other record that can't be read is the
 attempt's error, which the step retries. Records are handed only to a host
-that keeps the run's state itself (`DeliveryStart.stateRecords`, see
-[worker-protocol.md](worker-protocol.md), State references): for any other,
-the core replaces them with the values they stand for, and removes a step
-input's marker.
+that keeps the run's state: a sandboxed engine's, or one that sets
+`DeliveryStart.stateRecords` (see [worker-protocol.md](worker-protocol.md),
+State references). For any other, the core replaces them with the values they
+stand for, and removes a step input's marker.
 
 A workflow that reads records marks each step input
 `{ args, closureVars?, thisVal? }` it writes with `stateRefs: 1`, after its
 other keys; a step whose input lacks the marker writes no records. The
-core marks every such input, its own steps' too.
+core marks every such input it writes, its own steps' too; a host that keeps
+the state marks its own.
 
 The Workflow SDK writes as state the values a workflow froze, with
 `Object.freeze` or immer, and knows them by object identity: a value is a
