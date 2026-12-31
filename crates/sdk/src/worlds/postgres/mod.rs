@@ -66,6 +66,7 @@ mod codec;
 mod config;
 mod encryption_keys;
 mod events_feed;
+mod graphile_migrate;
 mod handler;
 mod leases;
 mod loopback;
