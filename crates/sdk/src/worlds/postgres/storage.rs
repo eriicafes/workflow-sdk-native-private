@@ -23,6 +23,7 @@ use workflow_sdk_rs_protocol::world::{
 
 use super::codec::Sql;
 use super::store::{Db, Fail, Session};
+use super::streamer::PageSize;
 use super::{notify, sql, streamer};
 
 /// The page size of `runs.list` when the call names none.
@@ -398,10 +399,11 @@ impl Db {
                 Ok(ClientResult::Done)
             }
             ClientCall::StreamsGetChunks(input) => {
+                let size = PageSize::asked(&input);
                 let page = if input.wait.is_some() {
-                    streamer::read_waiting(self, notifications, &input).await
+                    streamer::read_waiting(self, notifications, &input, size).await
                 } else {
-                    streamer::read(self, &input).await
+                    streamer::read(self, &input, size).await
                 };
                 page.map(ClientResult::StreamChunks).map_err(fail)
             }

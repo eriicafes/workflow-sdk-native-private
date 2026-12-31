@@ -31,6 +31,7 @@ use super::queue::{Dedup, Delivery, Jobs, Target};
 use super::retention::Retention;
 use super::runner::{Runner, RunnerOptions};
 use super::store::Db;
+use super::streamer::PageSize;
 use super::{
     Config, analytics, events_feed, loopback, notify, queue, retention, schema, sql, store,
     streamer,
@@ -41,8 +42,8 @@ use crate::worlds::streamer::{WriterPosition, deduping_write_session};
 use crate::worlds::urls::delivery_base_url;
 use crate::worlds::{
     BoundExecutor, BoxFuture, EventFeed, EventsSubscribeInput, RunsGetManyInput,
-    RunsWaitForTerminalStatusInput, Runtime, StreamWriteSession, StreamsCreateWriteSessionInput,
-    World, WorldCapabilities, flow_route,
+    RunsWaitForTerminalStatusInput, Runtime, StreamChunksResponse, StreamWriteSession,
+    StreamsCreateWriteSessionInput, StreamsGetChunksInput, World, WorldCapabilities, flow_route,
 };
 
 /// The World's storage: its database, and the listening connection its
@@ -870,6 +871,21 @@ impl PostgresWorld {
         ))
     }
 
+    /// A page of a stream's chunks that goes on from the reader's last one,
+    /// of up to [`PageSize::FOLLOWING`].
+    fn read_following_chunks(
+        &self,
+        input: StreamsGetChunksInput,
+    ) -> BoxFuture<'_, Result<StreamChunksResponse, WorldError>> {
+        Box::pin(async move {
+            let storage = &self.inner.storage;
+            let size = PageSize::FOLLOWING;
+            streamer::read_waiting(&storage.db, &storage.notifications, &input, size)
+                .await
+                .map_err(store::Fail::into_world)
+        })
+    }
+
     /// `runs.getMany`: the runs in one query, in the order asked, `None`
     /// for each that doesn't exist.
     fn get_many_runs(
@@ -910,5 +926,6 @@ crate::worlds::serve_namespaces!(
     write_session = write_session,
     get_many = get_many_runs,
     wait_for_terminal_status = wait_for_run,
-    subscribe = subscribe_events
+    subscribe = subscribe_events,
+    following_chunks = read_following_chunks
 );
