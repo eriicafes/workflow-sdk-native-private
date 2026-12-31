@@ -77,16 +77,16 @@ pub(super) fn scrub_event_data(event_type: &str, data: &[u8]) -> Option<Option<V
 
 /// Appends the statements of a `purgeRun`: the run's payloads, its steps'
 /// and hooks', and its streams' chunks, each stream left empty and closed.
-/// Its events are scrubbed by the decision's commit.
+/// Its events are scrubbed by the decision's commit. The run's row is written
+/// first, for the reason [`delete_run_sql`] gives.
 pub(super) fn purge_run_sql(sql: &mut Sql, run_id: &str) {
-    sql.push("DELETE FROM workflow.workflow_stream_writers WHERE run_id = ")
-        .text(run_id)
-        .push(";\n");
     sql.push("UPDATE workflow.workflow_runs SET input_cbor = NULL, output_cbor = NULL, error_cbor = NULL WHERE id = ")
         .text(run_id)
         .push(";\nUPDATE workflow.workflow_steps SET input_cbor = NULL, output_cbor = NULL, error_cbor = NULL WHERE run_id = ")
         .text(run_id)
         .push(";\nUPDATE workflow.workflow_hooks SET metadata_cbor = NULL WHERE run_id = ")
+        .text(run_id)
+        .push(";\nDELETE FROM workflow.workflow_stream_writers WHERE run_id = ")
         .text(run_id)
         .push(";\nWITH streams AS (SELECT DISTINCT stream_id FROM workflow.workflow_stream_chunks WHERE run_id = ")
         .text(run_id)
@@ -102,9 +102,11 @@ pub(super) fn purge_run_sql(sql: &mut Sql, run_id: &str) {
 }
 
 /// Appends the statements of a `deleteRun`: every row of the run, and its
-/// tombstone.
+/// tombstone. The run's own row goes first: a stream write holds that row's
+/// lock until it commits, so the later statements see the chunks it stored.
 pub(super) fn delete_run_sql(sql: &mut Sql, run_id: &str) {
     for (table, column) in [
+        ("workflow_runs", "id"),
         ("workflow_events", "run_id"),
         ("workflow_steps", "run_id"),
         ("workflow_waits", "run_id"),
@@ -114,7 +116,6 @@ pub(super) fn delete_run_sql(sql: &mut Sql, run_id: &str) {
         ("workflow_stream_chunks", "run_id"),
         ("workflow_stream_writers", "run_id"),
         ("workflow_event_slots", "run_id"),
-        ("workflow_runs", "id"),
     ] {
         sql.push(&format!("DELETE FROM workflow.{table} WHERE {column} = "))
             .text(run_id)
