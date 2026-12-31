@@ -675,6 +675,7 @@ impl JsonParser<'_> {
         let digits = self
             .bytes
             .get(self.at..self.at + 4)
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
             .and_then(|digits| std::str::from_utf8(digits).ok())
             .and_then(|digits| u32::from_str_radix(digits, 16).ok())
             .ok_or_else(|| self.error("invalid \\u escape"))?;
@@ -764,6 +765,8 @@ mod tests {
             let node = parse(&format!("[\"{escaped}\"]")).unwrap();
             assert_eq!(node, Node::String(read.into()), "{escaped}");
         }
-        assert!(parse(r#"["\ud800\u00"]"#).is_err());
+        for malformed in [r"\ud800\u00", r"\u+041", r"\ud800\u+c00"] {
+            assert!(parse(&format!("[\"{malformed}\"]")).is_err(), "{malformed}");
+        }
     }
 }
