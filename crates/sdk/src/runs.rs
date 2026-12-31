@@ -2,6 +2,7 @@
 //! the completion hook of the parent that started it, and the runs its
 //! released lock slots were handed to.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -369,7 +370,7 @@ pub(crate) async fn wake_up_run(
         .await?;
     supported(run.spec_version)?;
     let mut created = Vec::new();
-    let mut completed = Vec::new();
+    let mut completed = HashSet::new();
     let mut cursor = None;
     loop {
         let input = EventsListInput {
@@ -385,7 +386,9 @@ pub(crate) async fn wake_up_run(
         for event in page.data {
             match event.kind {
                 EventKind::WaitCreated(_) => created.push(event.correlation_id),
-                EventKind::WaitCompleted(_) => completed.push(event.correlation_id),
+                EventKind::WaitCompleted(_) => {
+                    completed.insert(event.correlation_id);
+                }
                 _ => {}
             }
         }
@@ -394,10 +397,11 @@ pub(crate) async fn wake_up_run(
             _ => break,
         }
     }
+    let named: HashSet<&String> = correlation_ids.iter().collect();
     let waits: Vec<String> = created
         .into_iter()
         .filter(|wait| !completed.contains(wait))
-        .filter(|wait| correlation_ids.is_empty() || correlation_ids.contains(wait))
+        .filter(|wait| named.is_empty() || named.contains(wait))
         .collect();
     let mut opts = QueueOptions {
         spec_version: Some(run.spec_version),
