@@ -41,30 +41,36 @@ pub(super) fn pool_options() -> PgPoolOptions {
         })
 }
 
-/// Whether `error` says the connection was lost, by the socket or by the
-/// server or proxy that closed it.
-fn is_lost(error: &sqlx::Error) -> bool {
-    match error {
-        sqlx::Error::Io(_) => true,
-        sqlx::Error::Database(error) => error.code().is_some_and(|code| {
-            code.starts_with("08") || matches!(code.as_ref(), "57P01" | "57P02" | "57P03" | "57P05")
-        }),
-        _ => false,
+/// A pooled connection that SQL text may begin a transaction on.
+pub(super) struct Held {
+    pub(super) conn: PoolConnection<Postgres>,
+    /// Whether the transaction may be open on the server, or the connection
+    /// was lost: it is then closed when dropped.
+    pub(super) open: bool,
+}
+
+impl Drop for Held {
+    /// SQLx doesn't know of a transaction begun with SQL text, and would
+    /// return the connection to its pool with the transaction open.
+    fn drop(&mut self) {
+        if self.open {
+            self.conn.close_on_drop();
+        }
     }
 }
 
 /// The connection of a transaction, and the result of the text that began it.
-type Begun = (PoolConnection<Postgres>, Result<Vec<PgRow>, sqlx::Error>);
+type Begun = (Held, Result<Vec<PgRow>, sqlx::Error>);
 
 type Query<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
 
-/// Runs queries with bound values on the World's pool. SQLx sends such a
-/// query as two requests, one that prepares its statement and one that runs
-/// it. A transaction-mode pooler may hand each to a different connection, and
-/// one that doesn't support named prepared statements then loses the
-/// statement, so without them each query runs in a transaction, which keeps
-/// its connection. SQL text without bound values is one request, and needs
-/// none of this.
+/// Runs the World's queries on its pool. SQLx sends a query with bound values
+/// as two requests, one that prepares its statement and one that runs it. A
+/// transaction-mode pooler may hand each to a different connection, and one
+/// that doesn't support named prepared statements then loses the statement, so
+/// without them each query runs in a transaction, which keeps its connection.
+/// SQL text without bound values is one request, and needs no transaction: see
+/// [`Queries::read`].
 #[derive(Clone)]
 pub(super) struct Queries {
     pool: PgPool,
@@ -83,50 +89,58 @@ impl Queries {
         self.pool.begin().await
     }
 
-    /// Runs SQL text that begins a transaction, and commits it too when
-    /// `commits`, and returns its connection with its result. The connection
-    /// of a statement that failed still needs its rollback; a lost one is an
-    /// error.
-    pub(super) async fn begin_with(&self, sql: &str, commits: bool) -> Result<Begun, sqlx::Error> {
-        if commits {
-            self.run(sql).await
+    /// Runs SQL text that begins a transaction, and ends it too when `ends`,
+    /// and returns its connection with its result. Text that ends it may
+    /// commit, so it is never run twice. The connection of a statement that
+    /// failed still needs its rollback; a lost one is an error.
+    pub(super) async fn begin_with(&self, sql: &str, ends: bool) -> Result<Begun, sqlx::Error> {
+        if ends {
+            self.run(sql, true).await
         } else {
-            self.start_over(sql, ANSWER_WITHIN).await
+            self.start_over(sql, ANSWER_WITHIN, true).await
         }
     }
 
     /// Runs SQL text that only reads.
     pub(super) async fn read(&self, sql: &str) -> Result<Vec<PgRow>, sqlx::Error> {
-        let (_connection, rows) = self.start_over(sql, ANSWER_WITHIN).await?;
+        let (_connection, rows) = self.start_over(sql, ANSWER_WITHIN, false).await?;
         rows
     }
 
-    /// Runs SQL text that commits nothing: it reads, or begins a transaction,
-    /// which ends with its connection. It takes a connection used just now
-    /// without a ping, and when that one turns out to be lost, or doesn't
-    /// answer `within` this long, runs the text once more on another.
-    async fn start_over(&self, sql: &str, within: Duration) -> Result<Begun, sqlx::Error> {
+    /// Runs SQL text that commits nothing: it reads, or `begins` a
+    /// transaction, which ends with its connection. It takes a connection
+    /// used just now without a ping, and when that one turns out to be lost,
+    /// or doesn't answer `within` this long, runs the text once more on
+    /// another.
+    async fn start_over(
+        &self,
+        sql: &str,
+        within: Duration,
+        begins: bool,
+    ) -> Result<Begun, sqlx::Error> {
         let taken = UNPINGED.scope(Cell::new(false), async {
-            let connection = self.pool.acquire().await?;
-            Ok::<_, sqlx::Error>((connection, UNPINGED.with(Cell::get)))
+            let conn = self.pool.acquire().await?;
+            Ok::<_, sqlx::Error>((conn, UNPINGED.with(Cell::get)))
         });
-        let (mut connection, unpinged) = taken.await?;
+        let (conn, unpinged) = taken.await?;
         if !unpinged {
-            return run_on(connection, sql).await;
+            return run_on(conn, sql, begins).await;
         }
-        match tokio::time::timeout(within, raw(sql).fetch_all(&mut *connection)).await {
+        let mut held = Held { conn, open: begins };
+        match tokio::time::timeout(within, raw(sql).fetch_all(&mut *held.conn)).await {
             Ok(Err(error)) if is_lost(&error) => {}
-            Ok(result) => return Ok((connection, result)),
+            Ok(result) => return Ok((held, result)),
             Err(_) => {}
         }
-        connection.close_on_drop();
-        drop(connection);
-        self.run(sql).await
+        held.open = true;
+        drop(held);
+        self.run(sql, begins).await
     }
 
-    /// Runs SQL text on a connection the pool pinged.
-    async fn run(&self, sql: &str) -> Result<Begun, sqlx::Error> {
-        run_on(self.pool.acquire().await?, sql).await
+    /// Runs SQL text, which may begin a transaction when it `begins`, on a
+    /// connection the pool pinged.
+    async fn run(&self, sql: &str, begins: bool) -> Result<Begun, sqlx::Error> {
+        run_on(self.pool.acquire().await?, sql, begins).await
     }
 
     pub(super) async fn fetch_all(&self, query: Query<'_>) -> Result<Vec<PgRow>, sqlx::Error> {
@@ -202,14 +216,32 @@ impl DbExecutor for GraphileQueries {
     }
 }
 
-/// Runs SQL text on `connection`, which is closed when it is lost.
-async fn run_on(mut connection: PoolConnection<Postgres>, sql: &str) -> Result<Begun, sqlx::Error> {
-    match raw(sql).fetch_all(&mut *connection).await {
+/// Runs SQL text on `conn`, which is closed when it is lost, or when the call
+/// is dropped before the text that `begins` a transaction was answered.
+async fn run_on(
+    conn: PoolConnection<Postgres>,
+    sql: &str,
+    begins: bool,
+) -> Result<Begun, sqlx::Error> {
+    let mut held = Held { conn, open: begins };
+    match raw(sql).fetch_all(&mut *held.conn).await {
         Err(error) if is_lost(&error) => {
-            connection.close_on_drop();
+            held.open = true;
             Err(error)
         }
-        result => Ok((connection, result)),
+        result => Ok((held, result)),
+    }
+}
+
+/// Whether `error` says the connection was lost, by the socket or by the
+/// server or proxy that closed it.
+fn is_lost(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) => true,
+        sqlx::Error::Database(error) => error.code().is_some_and(|code| {
+            code.starts_with("08") || matches!(code.as_ref(), "57P01" | "57P02" | "57P03" | "57P05")
+        }),
+        _ => false,
     }
 }
 

@@ -22,9 +22,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value as Json;
-use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Postgres, Row};
+use sqlx::{PgPool, Row};
 use workflow_sdk_rs_core::rules::errors;
 use workflow_sdk_rs_protocol::entities::Hook;
 use workflow_sdk_rs_protocol::event::{Event, EventKind, EventType};
@@ -37,7 +36,7 @@ use workflow_sdk_rs_protocol::time::Timestamp;
 use workflow_sdk_rs_protocol::world::{LockHandoff, WorldError, WorldResult};
 
 use super::codec::{self, Sql};
-use super::queries::Queries;
+use super::queries::{Held, Queries};
 use super::sql;
 use crate::worlds::{BoxFuture, StoreTransaction};
 
@@ -103,10 +102,12 @@ impl Fail {
 }
 
 /// A transaction on one connection, taken and begun by its first statement.
+/// One that is dropped before it ends, as when its call is cancelled, closes
+/// its connection.
 pub(super) struct Session<'a> {
     queries: &'a Queries,
     /// The connection, once the transaction is open.
-    conn: Option<PoolConnection<Postgres>>,
+    conn: Option<Held>,
 }
 
 impl<'a> Session<'a> {
@@ -128,7 +129,7 @@ impl<'a> Session<'a> {
     async fn send(&mut self, sql: &str, ends: bool) -> Result<Vec<PgRow>, sqlx::Error> {
         if let Some(conn) = &mut self.conn {
             return sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
-                .fetch_all(&mut **conn)
+                .fetch_all(&mut *conn.conn)
                 .await;
         }
         let text = format!(
@@ -153,8 +154,9 @@ impl<'a> Session<'a> {
     ) -> Result<Vec<PgRow>, sqlx::Error> {
         let end = if commit { "COMMIT" } else { "ROLLBACK" };
         let result = self.send(&format!("{sql};\n{end}"), true).await;
-        if result.is_err() {
-            self.abort().await;
+        match (&result, &mut self.conn) {
+            (Ok(_), Some(conn)) => conn.open = false,
+            _ => self.abort().await,
         }
         result
     }
@@ -162,10 +164,9 @@ impl<'a> Session<'a> {
     /// Ends the transaction without committing it. A connection that can't
     /// roll back is closed.
     pub(super) async fn abort(self) {
-        if let Some(mut conn) = self.conn
-            && sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.is_err()
-        {
-            let _ = conn.close().await;
+        if let Some(mut conn) = self.conn {
+            let rollback = sqlx::raw_sql("ROLLBACK").execute(&mut *conn.conn);
+            conn.open = rollback.await.is_err();
         }
     }
 }
@@ -1211,3 +1212,7 @@ fn insert_event(sql: &mut Sql, event: &Event, data: Option<&[u8]>, digest: Optio
         .opt_int(event.consumed_through.map(|through| through.min(i32::MAX as u64)))
         .push(");\n");
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

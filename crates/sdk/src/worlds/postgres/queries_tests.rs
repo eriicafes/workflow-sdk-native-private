@@ -1,5 +1,5 @@
-//! The World's queries without named prepared statements, on connections that
-//! were lost, and the retention sweep's ticks.
+//! The World's queries without named prepared statements and on lost
+//! connections, and the retention sweep's ticks.
 
 use sqlx::{Connection, Row};
 use time::{Duration, OffsetDateTime};
@@ -147,7 +147,7 @@ async fn text_that_commits_runs_once_on_a_lost_connection() {
     .await;
     let text = format!("SELECT nextval('{sequence}'); SELECT pg_sleep(0.5)");
     let within = std::time::Duration::from_millis(100);
-    let (connection, rows) = queries.start_over(&text, within).await.unwrap();
+    let (connection, rows) = queries.start_over(&text, within, false).await.unwrap();
     assert_eq!(rows.unwrap().len(), 2);
     drop(connection);
     let last = format!("SELECT last_value FROM {sequence}");
